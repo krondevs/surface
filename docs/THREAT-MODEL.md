@@ -103,6 +103,7 @@ Trust boundaries:
 | A8 | Local attacker on a client/agent host | Reads keys, logs, registry cache | Keys `0600`, dirs `0700`, peer cache atomic `0600`, Android app storage private | `surface.log` is `0644` and contains metadata; root can read everything; no HSM/TPM support |
 | A9 | Malicious or unavailable seeds | Withhold peers, delay, return decoys | Multiple seeds, local peer cache, discovery degrades to configured `node_addrs` | Censorship and eclipse are possible; seeds are a centralization point |
 | A10 | Node operator under legal pressure | Logs, blocks, discloses | Zero trust for `.surface` data; no account system; minimal metadata | Metadata disclosure is possible by design |
+| A11 | Malicious exit peer (client/agent) | Sees clearnet destinations, volume, timing; can block or tamper with HTTP; can log domains | HTTPS/TLS to the destination protects content; destination validation blocks LAN scans; node fallback on failure; optional allowlist | It can observe metadata, refuse service, or tamper with plain HTTP; it can attempt Sybil concentration. There is no reputation or trustless exit |
 
 ## 5. Assumptions
 
@@ -156,6 +157,27 @@ for `.onion`. Consequences:
   destination to local DNS; leave the fallback off in censored environments.
 - There is no per-request ACL: any authorized client can reach any host and
   port the node can reach.
+
+#### Exit sharing (client/agent peers)
+
+With `exit_policy: prefer_clients` or `only_clients`, a client or agent can be
+the clearnet exit. Consequences:
+
+- The peer sees the destination domain, IP, volume, timing, and plain HTTP.
+  HTTPS content remains protected by TLS to the destination; the peer cannot
+  read it without a trusted certificate.
+- The peer's IP is the one the destination sees. The peer can be legally
+  responsible for the relayed traffic.
+- A peer can block, delay, reset, or substitute plain HTTP responses. `.surface`
+  is unaffected because it uses its own Noise channel.
+- The node validates the peer's session, but not its honesty. Optional
+  `client_exit_allowed_keys` / `client_exit_denied_keys` reduce exposure.
+- Exit peers must reject loopback, private, link-local, CGNAT and local names.
+  They must resolve the hostname and validate every resolved IP to prevent DNS
+  rebinding and LAN scanning.
+- A Sybil peer can contribute many sessions to attract traffic. The node uses
+  round-robin/random selection and per-peer stream limits, but there is no
+  reputation, diversity guarantee, or trustless exit.
 
 ### 6.3 `.onion` request
 

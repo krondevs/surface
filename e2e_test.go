@@ -363,7 +363,7 @@ func TestNodeRejectsPlaintextSurface(t *testing.T) {
 	clientSide.SetDeadline(deadline)
 	serverSide.SetDeadline(deadline)
 
-	go node.handleRequestStream(serverSide)
+	go node.handleRequestStream(sessions.Snapshot()[0], serverSide)
 
 	if err := writeRequestHeaderV2(clientSide, "abc.surface", 80); err != nil {
 		t.Fatal(err)
@@ -393,14 +393,18 @@ func TestNodeV1ClearnetCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node := &Node{internet: dialer, logger: logger}
+	settings := &Settings{}
+	settings.applyDefaults()
+	sessions := NewSessionManager()
+	node := &Node{settings: settings, internet: dialer, logger: logger, sessions: sessions}
+	node.clientExits = NewClientExitPool(settings, sessions, logger)
 
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 	deadline := time.Now().Add(5 * time.Second)
 	clientSide.SetDeadline(deadline)
 	serverSide.SetDeadline(deadline)
-	go node.handleRequestStream(serverSide)
+	go node.handleRequestStream(nil, serverSide)
 
 	if err := writeRequestHeader(clientSide, host, port); err != nil {
 		t.Fatal(err)

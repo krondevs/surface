@@ -70,6 +70,8 @@ node                                                    peer
 | `2` | client | yamux, client opens streams |
 | `3` | peer node (announce/challenge) | signed peer envelope |
 | `4` | peer list request | signed peer envelope |
+| `6` | client exit session | 2-byte length + exit capabilities JSON, then yamux |
+| `7` | agent exit session | 2-byte length + exit capabilities JSON, then yamux |
 
 Status byte sent by the node:
 
@@ -87,7 +89,10 @@ yamux roles:
 
 - agent registration: node is the yamux **client** (opens streams to the
   agent), agent is the yamux **server** (accepts them),
-- client connection: node is the yamux **server**, client is the yamux **client**.
+- client connection: node is the yamux **server**, client is the yamux **client**,
+- exit sessions (`ctype 6` and `7`): the peer is the yamux **client** and the
+  node is the yamux **server**; the node opens reverse exit streams and the
+  peer calls `Accept()`.
 
 yamux settings: keepalive enabled, interval 15 s, connection write timeout 30 s,
 logs discarded.
@@ -192,7 +197,10 @@ channel (`.surface`). The node does not send further metadata.
 | `*.surface`, v2 | registry lookup by `(name, port)`; require an online E2E session; open a yamux stream to the agent; write the 2-byte virtual port; reply `respOK` + agent key; relay |
 | `*.surface`, v1 | open the agent stream, write the virtual port, relay plaintext; the agent's Noise responder fails and closes |
 | `*.onion` | `onion_proxy` only (SOCKS5). No direct fallback. Failure → `respExitUnavailable` |
-| everything else | `exit_proxy` if configured, else direct. Failure → `respNotFound` (or `respExitUnavailable` for onion) |
+| private/local clearnet | node's own exit (or error with `only_clients`), unless `client_exit_allow_private` |
+| other clearnet, `exit_policy=direct` | `exit_proxy` if configured, else direct. Failure → `respNotFound` |
+| other clearnet, `prefer_clients` | try client/agent exit peers; fall back to the node's own exit |
+| other clearnet, `only_clients` | client/agent exit peers only; failure → `respNotFound` |
 
 These status codes are v2 only. A v1 stream has no response header: it is
 served if possible and simply closed on failure.
@@ -221,6 +229,52 @@ unencrypted but inside TLS and the yamux session, **before** the E2E handshake:
 The Noise prologue also includes the port, so a relay that rewrites these two
 bytes causes a prologue mismatch. The port is therefore authenticated by the
 E2E layer, not by the 2-byte field.
+
+### 4.6 Exit sharing
+
+After a `ctype = 6` (client) or `ctype = 7` (agent) handshake and `status = 0`,
+the peer sends its exit capabilities as:
+
+```
++-------------------+------------------------------+
+| length (2 BE)     | capabilities JSON            |
++-------------------+------------------------------+
+```
+
+```json
+{"v":1,"serve_exit":true,"max_streams":16,"allow_private":false,"allow_onion":false}
+```
+
+The node then starts yamux and may open a reverse exit stream. The node writes:
+
+```
++--------+---------+-------+---------+--------+--------+
+| 0xEC   | version | flags | hostLen | host   | port   |
+| 1 byte | 1 byte  | 1     | 1 byte  | N      | 2 BE   |
++--------+---------+-------+---------+--------+--------+
+```
+
+The peer validates the destination (including every resolved IP), connects,
+and replies with one status byte:
+
+| Value | Meaning |
+| --- | --- |
+| `0` | connected; the stream becomes a raw TCP pipe |
+| `1` | DNS/connect failure |
+| `2` | destination blocked by policy |
+| `3` | stream limit reached |
+| `4` | exit sharing disabled by the peer |
+
+Clearnet exit sharing never uses `exit_proxy` in the peer, and `.onion` is
+blocked by default. `.surface` is resolved before this path and never enters it.
+
+To toggle contribution without reconnecting, the peer opens a control stream:
+
+```
+0x00 0x03 0x01 <jsonLen u16> <JSON {"serve_exit": bool}>
+```
+
+The node updates the session capability. Old nodes reject version 3 cleanly.
 
 ## 5. End-to-end layer
 
@@ -349,7 +403,16 @@ owns the SOCKS5 listener and the E2E handshake.
 
 | Parameter | Value | Where |
 | --- | --- | --- |
-| Connection handshake deadline | 15 s | `handshakeTimeout` |
+| Connection handshake deadline | 15 s (configurable) | `handshake_timeout_seconds` |
+| Request header deadline | 10 s (configurable) | `request_header_timeout_seconds` |
+| Virtual-port deadline | 10 s (configurable) | `virtual_port_timeout_seconds` |
+| E2E handshake deadline | 15 s (configurable) | `e2e_handshake_timeout_seconds` |
+| Idle relay timeout | 900 s (configurable) | `stream_idle_timeout_seconds` |
+| Max concurrent connections | 8192 global / 1024 per IP | `max_connections`, `max_connections_per_ip` |
+| Max streams | 128 per session / 16384 global | `max_streams_per_session`, `max_streams_global` |
+| Max services per agent | 256 | `max_services_per_agent` |
+| Max agent sessions | 1024 | `max_agent_sessions` |
+| Peer callback concurrency | 16 | `peer_callback_concurrency` |
 | Registration JSON size | 1 .. 65536 bytes | `readRegistration` |
 | TLS minimum version | 1.2 | `dialTLSAddr`, `startTunnelListener` |
 | TLS dial timeout | 15 s | `dialTLSAddr` |

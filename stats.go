@@ -12,17 +12,20 @@ type TrafficClass uint8
 const (
 	TrafficSurface TrafficClass = iota
 	TrafficExit
+	TrafficExitServed
 )
 
 // TrafficCounters is the wire and snapshot representation of relayed payload
 // bytes. Ingress is client -> node -> upstream; Egress is the reverse path.
 type TrafficCounters struct {
-	Ingress        uint64 `json:"ingress"`
-	Egress         uint64 `json:"egress"`
-	SurfaceIngress uint64 `json:"surface_ingress"`
-	SurfaceEgress  uint64 `json:"surface_egress"`
-	ExitIngress    uint64 `json:"exit_ingress"`
-	ExitEgress     uint64 `json:"exit_egress"`
+	Ingress           uint64 `json:"ingress"`
+	Egress            uint64 `json:"egress"`
+	SurfaceIngress    uint64 `json:"surface_ingress"`
+	SurfaceEgress     uint64 `json:"surface_egress"`
+	ExitIngress       uint64 `json:"exit_ingress"`
+	ExitEgress        uint64 `json:"exit_egress"`
+	ExitServedIngress uint64 `json:"exit_served_ingress,omitempty"`
+	ExitServedEgress  uint64 `json:"exit_served_egress,omitempty"`
 }
 
 func (c TrafficCounters) Total() uint64 {
@@ -37,15 +40,21 @@ func (c TrafficCounters) Exit() uint64 {
 	return c.ExitIngress + c.ExitEgress
 }
 
+func (c TrafficCounters) ExitServed() uint64 {
+	return c.ExitServedIngress + c.ExitServedEgress
+}
+
 // TrafficMeter accumulates relayed payload bytes without holding a lock on the
 // data path. A nil meter is safe and is used for roles that do not report.
 type TrafficMeter struct {
-	ingress        atomic.Uint64
-	egress         atomic.Uint64
-	surfaceIngress atomic.Uint64
-	surfaceEgress  atomic.Uint64
-	exitIngress    atomic.Uint64
-	exitEgress     atomic.Uint64
+	ingress           atomic.Uint64
+	egress            atomic.Uint64
+	surfaceIngress    atomic.Uint64
+	surfaceEgress     atomic.Uint64
+	exitIngress       atomic.Uint64
+	exitEgress        atomic.Uint64
+	exitServedIngress atomic.Uint64
+	exitServedEgress  atomic.Uint64
 }
 
 func NewTrafficMeter() *TrafficMeter {
@@ -57,6 +66,14 @@ func (m *TrafficMeter) Add(class TrafficClass, ingress bool, n int64) {
 		return
 	}
 	v := uint64(n)
+	if class == TrafficExitServed {
+		if ingress {
+			m.exitServedIngress.Add(v)
+		} else {
+			m.exitServedEgress.Add(v)
+		}
+		return
+	}
 	if ingress {
 		m.ingress.Add(v)
 		if class == TrafficSurface {
@@ -79,12 +96,14 @@ func (m *TrafficMeter) Snapshot() TrafficCounters {
 		return TrafficCounters{}
 	}
 	return TrafficCounters{
-		Ingress:        m.ingress.Load(),
-		Egress:         m.egress.Load(),
-		SurfaceIngress: m.surfaceIngress.Load(),
-		SurfaceEgress:  m.surfaceEgress.Load(),
-		ExitIngress:    m.exitIngress.Load(),
-		ExitEgress:     m.exitEgress.Load(),
+		Ingress:           m.ingress.Load(),
+		Egress:            m.egress.Load(),
+		SurfaceIngress:    m.surfaceIngress.Load(),
+		SurfaceEgress:     m.surfaceEgress.Load(),
+		ExitIngress:       m.exitIngress.Load(),
+		ExitEgress:        m.exitEgress.Load(),
+		ExitServedIngress: m.exitServedIngress.Load(),
+		ExitServedEgress:  m.exitServedEgress.Load(),
 	}
 }
 

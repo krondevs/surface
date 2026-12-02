@@ -10,6 +10,7 @@ func runCombined(ctx context.Context, s *Settings, logger *log.Logger) error {
 	if err := ensureClientCert(s); err != nil {
 		return err
 	}
+	s.Meter = NewTrafficMeter()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -14,6 +14,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -21,16 +23,70 @@ import (
 )
 
 type Node struct {
-	settings  *Settings
-	db        *gorm.DB
-	registry  *Registry
-	sessions  *SessionManager
-	internet  *InternetDialer
-	peers     *PeerManager
-	identity  ed25519.PrivateKey
-	publicKey string
-	stats     *TrafficMeter
-	logger    *log.Logger
+	settings    *Settings
+	db          *gorm.DB
+	registry    *Registry
+	sessions    *SessionManager
+	internet    *InternetDialer
+	clientExits *ClientExitPool
+	peers       *PeerManager
+	identity    ed25519.PrivateKey
+	publicKey   string
+	stats       *TrafficMeter
+	logger      *log.Logger
+
+	limitsOnce    sync.Once
+	conns         *connLimiter
+	streamSem     chan struct{}
+	agentSessions atomic.Int64
+	counters      nodeCounters
+}
+
+func (n *Node) initLimits() {
+	if n == nil {
+		return
+	}
+	n.limitsOnce.Do(func() {
+		n.conns = newConnLimiter(n.settings.maxConnections(), n.settings.maxConnectionsPerIP())
+		n.streamSem = make(chan struct{}, n.settings.maxStreamsGlobal())
+	})
+}
+
+func (n *Node) tryAcquireGlobalStream() bool {
+	if n == nil {
+		return false
+	}
+	n.initLimits()
+	return tryAcquireSem(n.streamSem)
+}
+
+func (n *Node) releaseGlobalStream() {
+	if n == nil {
+		return
+	}
+	releaseSem(n.streamSem)
+}
+
+func (n *Node) tryAcquireAgentSession() bool {
+	if n == nil {
+		return false
+	}
+	max := int64(n.settings.maxAgentSessions())
+	for {
+		current := n.agentSessions.Load()
+		if current >= max {
+			return false
+		}
+		if n.agentSessions.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (n *Node) releaseAgentSession() {
+	if n != nil {
+		n.agentSessions.Add(-1)
+	}
 }
 
 func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
@@ -63,6 +119,7 @@ func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
 		logger:    logger,
 	}
 	node.peers = NewPeerManager(s, node.registry, nodeKey, logger)
+	node.clientExits = NewClientExitPool(s, node.sessions, logger)
 	logger.Printf("node public key: %s", publicKey)
 	go node.peers.Run(ctx)
 	statsDone := make(chan struct{})
@@ -113,6 +170,7 @@ func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
 }
 
 func (n *Node) startTunnelListener(ctx context.Context) error {
+	n.initLimits()
 	cert, err := tls.LoadX509KeyPair(n.settings.TLSCertFile, n.settings.TLSKeyFile)
 	if err != nil {
 		return err
@@ -136,7 +194,16 @@ func (n *Node) startTunnelListener(ctx context.Context) error {
 			if err != nil {
 				return
 			}
-			go n.handleTunnelConn(conn)
+			ip := ipString(remoteIP(conn))
+			if !n.conns.Acquire(ip) {
+				n.counters.rejectedConnections.Add(1)
+				conn.Close()
+				continue
+			}
+			go func() {
+				defer n.conns.Release(ip)
+				n.handleTunnelConn(conn)
+			}()
 		}
 	}()
 	return nil
@@ -144,7 +211,7 @@ func (n *Node) startTunnelListener(ctx context.Context) error {
 
 func (n *Node) handleTunnelConn(conn net.Conn) {
 	defer conn.Close()
-	ctype, pub, err := readPeerHandshake(conn, handshakeTimeout)
+	ctype, pub, err := readPeerHandshake(conn, n.settings.handshakeTimeout())
 	if err != nil {
 		return
 	}
@@ -159,20 +226,29 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 		if err := writeStatus(conn, 0); err != nil {
 			return
 		}
-		reg, err := readRegistration(conn, handshakeTimeout)
+		reg, err := readRegistration(conn, n.settings.handshakeTimeout())
 		if err != nil {
 			return
 		}
 		name := NormalizeHost(reg.Name)
-		if name != DeriveName(pub) || len(reg.Services) == 0 {
+		if name != DeriveName(pub) {
 			return
 		}
+		if err := validateAgentServices(reg.Services, n.settings.maxServicesPerAgent()); err != nil {
+			n.counters.rejectedAgents.Add(1)
+			return
+		}
+		if !n.tryAcquireAgentSession() {
+			n.counters.rejectedAgents.Add(1)
+			return
+		}
+		defer n.releaseAgentSession()
 		mux, err := yamux.Client(conn, yamuxConfig())
 		if err != nil {
 			return
 		}
 		sessionID := randomID()
-		n.sessions.Add(&Session{
+		session := &Session{
 			ID:        sessionID,
 			PublicKey: publicKey,
 			Name:      name,
@@ -181,7 +257,9 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 			Conn:      conn,
 			Mux:       mux,
 			CreatedAt: time.Now(),
-		})
+		}
+		session.initStreams(n.settings.maxStreamsPerSession())
+		n.sessions.Add(session)
 		for _, svc := range reg.Services {
 			n.registry.UpsertService(name, publicKey, svc.VirtualPort, sessionID)
 		}
@@ -199,28 +277,65 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 		if err := writeStatus(conn, 0); err != nil {
 			return
 		}
+		n.serveClientSession(conn, publicKey, nil)
+
+	case connClientExit:
+		if !n.clientAllowed(publicKey) {
+			writeStatus(conn, 2)
+			return
+		}
+		if err := writeStatus(conn, 0); err != nil {
+			return
+		}
+		conn.SetReadDeadline(time.Now().Add(n.settings.handshakeTimeout()))
+		caps, err := readClientExitCaps(conn)
+		conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			return
+		}
+		n.serveClientSession(conn, publicKey, caps)
+
+	case connAgentExit:
+		if !n.agentAllowed(publicKey) {
+			writeStatus(conn, 2)
+			return
+		}
+		if err := writeStatus(conn, 0); err != nil {
+			return
+		}
+		conn.SetReadDeadline(time.Now().Add(n.settings.handshakeTimeout()))
+		caps, err := readClientExitCaps(conn)
+		conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			return
+		}
+		if !n.tryAcquireAgentSession() {
+			n.counters.rejectedAgents.Add(1)
+			return
+		}
+		defer n.releaseAgentSession()
 		mux, err := yamux.Server(conn, yamuxConfig())
 		if err != nil {
 			return
 		}
 		sessionID := randomID()
-		n.sessions.Add(&Session{
+		session := &Session{
 			ID:        sessionID,
 			PublicKey: publicKey,
-			Role:      "client",
+			Role:      "agent",
 			Conn:      conn,
 			Mux:       mux,
 			CreatedAt: time.Now(),
-		})
-		n.logger.Printf("client connected key=%s", publicKey)
-		for {
-			stream, err := mux.Accept()
-			if err != nil {
-				break
-			}
-			go n.handleRequestStream(stream)
+			ExitCaps:  caps,
 		}
+		session.initStreams(n.settings.maxStreamsPerSession())
+		session.ExitEnabled.Store(caps.ServeExit)
+		n.sessions.Add(session)
+		n.logger.Printf("agent exit session key=%s serve=%t", publicKey, caps.ServeExit)
+		<-mux.CloseChan()
+		n.clientExits.Remove(sessionID)
 		n.sessions.Remove(sessionID)
+		n.logger.Printf("agent exit disconnected key=%s", publicKey)
 
 	case connNode:
 		if !n.nodeAllowed(publicKey) {
@@ -243,13 +358,77 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 	}
 }
 
-func (n *Node) handleRequestStream(stream net.Conn) {
-	defer stream.Close()
-	host, port, v2, err := readRequest(stream)
+func (n *Node) serveClientSession(conn net.Conn, publicKey string, caps *ClientExitCaps) {
+	mux, err := yamux.Server(conn, yamuxConfig())
 	if err != nil {
 		return
 	}
-	host = NormalizeHost(host)
+	sessionID := randomID()
+	session := &Session{
+		ID:        sessionID,
+		PublicKey: publicKey,
+		Role:      "client",
+		Conn:      conn,
+		Mux:       mux,
+		CreatedAt: time.Now(),
+		ExitCaps:  caps,
+	}
+	session.initStreams(n.settings.maxStreamsPerSession())
+	if caps != nil {
+		session.ExitEnabled.Store(caps.ServeExit)
+	}
+	n.sessions.Add(session)
+	if caps != nil {
+		n.logger.Printf("client connected key=%s exit=%t", publicKey, caps.ServeExit)
+	} else {
+		n.logger.Printf("client connected key=%s", publicKey)
+	}
+	for {
+		stream, err := mux.Accept()
+		if err != nil {
+			break
+		}
+		if !session.tryAcquireStream() {
+			n.counters.rejectedStreams.Add(1)
+			stream.Close()
+			continue
+		}
+		if !n.tryAcquireGlobalStream() {
+			session.releaseStream()
+			n.counters.rejectedStreams.Add(1)
+			stream.Close()
+			continue
+		}
+		go func() {
+			defer session.releaseStream()
+			defer n.releaseGlobalStream()
+			n.handleRequestStream(session, stream)
+		}()
+	}
+	n.clientExits.Remove(sessionID)
+	n.sessions.Remove(sessionID)
+}
+
+func (n *Node) handleRequestStream(session *Session, stream net.Conn) {
+	defer stream.Close()
+	stream.SetReadDeadline(time.Now().Add(n.settings.requestHeaderTimeout()))
+	req, err := readRequestEx(stream)
+	stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			n.counters.headerTimeouts.Add(1)
+		}
+		return
+	}
+	if req.IsControl {
+		if session != nil {
+			n.clientExits.SetEnabled(session.PublicKey, req.ControlEnabled)
+		}
+		return
+	}
+	host := NormalizeHost(req.Host)
+	port := req.Port
+	v2 := req.V2
 
 	if !v2 {
 		// Legacy v1 client: no metadata, no E2E. Clearnet keeps working; an
@@ -259,7 +438,7 @@ func (n *Node) handleRequestStream(stream net.Conn) {
 		if err != nil {
 			return
 		}
-		pipeMetered(stream, upstream, n.stats, trafficClassForHost(host))
+		pipeMeteredIdle(stream, upstream, n.stats, trafficClassForHost(host), n.settings.streamIdleTimeout())
 		return
 	}
 
@@ -269,12 +448,12 @@ func (n *Node) handleRequestStream(stream net.Conn) {
 			writeResponseHeader(stream, respNotFound, false, nil, 0)
 			return
 		}
-		session, ok := n.sessions.Get(service.SessionID)
+		agentSess, ok := n.sessions.Get(service.SessionID)
 		if !ok {
 			writeResponseHeader(stream, respNotFound, false, nil, 0)
 			return
 		}
-		if !session.E2E {
+		if !agentSess.E2E {
 			writeResponseHeader(stream, respE2EUnavailable, false, nil, 0)
 			return
 		}
@@ -283,7 +462,19 @@ func (n *Node) handleRequestStream(stream net.Conn) {
 			writeResponseHeader(stream, respBadRequest, false, nil, 0)
 			return
 		}
-		upstream, err := session.Mux.Open()
+		if !agentSess.tryAcquireStream() {
+			n.counters.rejectedStreams.Add(1)
+			writeResponseHeader(stream, respNotFound, false, nil, 0)
+			return
+		}
+		defer agentSess.releaseStream()
+		if !n.tryAcquireGlobalStream() {
+			n.counters.rejectedStreams.Add(1)
+			writeResponseHeader(stream, respNotFound, false, nil, 0)
+			return
+		}
+		defer n.releaseGlobalStream()
+		upstream, err := agentSess.Mux.Open()
 		if err != nil {
 			writeResponseHeader(stream, respNotFound, false, nil, 0)
 			return
@@ -297,11 +488,11 @@ func (n *Node) handleRequestStream(stream net.Conn) {
 			upstream.Close()
 			return
 		}
-		pipeMetered(stream, upstream, n.stats, TrafficSurface)
+		pipeMeteredIdle(stream, upstream, n.stats, TrafficSurface, n.settings.streamIdleTimeout())
 		return
 	}
 
-	upstream, err := n.internet.DialTarget(host, port)
+	upstream, err := n.dialUpstream(session, host, port)
 	if err != nil {
 		if IsOnionName(host) {
 			writeResponseHeader(stream, respExitUnavailable, false, nil, 0)
@@ -314,7 +505,48 @@ func (n *Node) handleRequestStream(stream net.Conn) {
 		upstream.Close()
 		return
 	}
-	pipeMetered(stream, upstream, n.stats, TrafficExit)
+	pipeMeteredIdle(stream, upstream, n.stats, TrafficExit, n.settings.streamIdleTimeout())
+}
+
+// dialUpstream applies the configured clearnet exit policy. .surface and
+// .onion never reach this path: .surface is resolved earlier and .onion must
+// always use the node's Tor proxy.
+func (n *Node) dialUpstream(requester *Session, host string, port int) (net.Conn, error) {
+	host = NormalizeHost(host)
+	if IsSurfaceName(host) {
+		return n.DialSurfaceE2E(host, port)
+	}
+	if IsOnionName(host) {
+		return n.internet.DialTarget(host, port)
+	}
+	if !n.settings.ClientExitAllowPrivate && isLocalExitDestination(host) {
+		return n.internet.DialTarget(host, port)
+	}
+	switch n.settings.effectiveExitPolicy() {
+	case "prefer_clients":
+		if n.clientExits != nil {
+			if conn, err := n.clientExits.Dial(context.Background(), requester, host, port); err == nil {
+				return conn, nil
+			}
+		}
+		return n.internet.DialTarget(host, port)
+	case "only_clients":
+		if n.clientExits != nil {
+			return n.clientExits.Dial(context.Background(), requester, host, port)
+		}
+		return nil, errNoClientExit
+	default:
+		return n.internet.DialTarget(host, port)
+	}
+}
+
+// isLocalExitDestination catches literal private addresses and obvious local
+// names before they can be offered to a client exit peer.
+func isLocalExitDestination(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return isBlockedExitIP(ip)
+	}
+	return isLocalExitHostname(host)
 }
 
 func (n *Node) DialTarget(host string, port int) (net.Conn, error) {
@@ -322,7 +554,27 @@ func (n *Node) DialTarget(host string, port int) (net.Conn, error) {
 	if IsSurfaceName(host) {
 		return n.DialSurfaceE2E(host, port)
 	}
-	return n.internet.DialTarget(host, port)
+	return n.dialUpstream(nil, host, port)
+}
+
+func (n *Node) acquireAgentStream(session *Session) (func(), error) {
+	if session == nil || session.Mux == nil {
+		return nil, errServiceNotFound
+	}
+	if !session.tryAcquireStream() {
+		return nil, errStreamLimit
+	}
+	if !n.tryAcquireGlobalStream() {
+		session.releaseStream()
+		return nil, errStreamLimit
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			session.releaseStream()
+			n.releaseGlobalStream()
+		})
+	}, nil
 }
 
 // DialTargetRaw resolves a .surface service without performing the E2E
@@ -339,17 +591,23 @@ func (n *Node) DialTargetRaw(host string, port int) (net.Conn, error) {
 		if !ok {
 			return nil, errServiceNotFound
 		}
+		release, err := n.acquireAgentStream(session)
+		if err != nil {
+			return nil, err
+		}
 		stream, err := session.Mux.Open()
 		if err != nil {
+			release()
 			return nil, err
 		}
 		if err := writeVirtualPort(stream, port); err != nil {
 			stream.Close()
+			release()
 			return nil, err
 		}
-		return stream, nil
+		return &releaseOnCloseConn{Conn: stream, release: release}, nil
 	}
-	return n.internet.DialTarget(host, port)
+	return n.dialUpstream(nil, host, port)
 }
 
 // DialSurfaceE2E resolves a .surface service in this node's registry and opens
@@ -375,22 +633,29 @@ func (n *Node) DialSurfaceE2E(host string, port int) (net.Conn, error) {
 	if DeriveName(pub) != host {
 		return nil, errors.New("agent key does not match service name")
 	}
+	release, err := n.acquireAgentStream(session)
+	if err != nil {
+		return nil, err
+	}
 	stream, err := session.Mux.Open()
 	if err != nil {
+		release()
 		return nil, err
 	}
 	if err := writeVirtualPort(stream, port); err != nil {
 		stream.Close()
+		release()
 		return nil, err
 	}
-	stream.SetDeadline(time.Now().Add(handshakeTimeout))
+	stream.SetDeadline(time.Now().Add(n.settings.e2eHandshakeTimeout()))
 	secure, err := dialE2E(stream, pub, host, port)
 	if err != nil {
 		stream.Close()
+		release()
 		return nil, err
 	}
 	stream.SetDeadline(time.Time{})
-	return secure, nil
+	return &releaseOnCloseConn{Conn: secure, release: release}, nil
 }
 
 func (n *Node) runSweeper(ctx context.Context) {
@@ -440,6 +705,26 @@ func (n *Node) nodeAllowed(publicKey string) bool {
 		}
 	}
 	return false
+}
+
+func validateAgentServices(services []ServiceDeclaration, max int) error {
+	if len(services) == 0 {
+		return errors.New("no services configured")
+	}
+	if max > 0 && len(services) > max {
+		return errors.New("too many services")
+	}
+	seen := make(map[int]bool, len(services))
+	for _, svc := range services {
+		if svc.VirtualPort < 1 || svc.VirtualPort > 65535 {
+			return errors.New("invalid virtual port")
+		}
+		if seen[svc.VirtualPort] {
+			return errors.New("duplicate virtual port")
+		}
+		seen[svc.VirtualPort] = true
+	}
+	return nil
 }
 
 func (n *Node) clientAllowed(publicKey string) bool {

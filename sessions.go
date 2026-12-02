@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -17,6 +18,34 @@ type Session struct {
 	Conn      net.Conn
 	Mux       *yamux.Session
 	CreatedAt time.Time
+
+	// Client/agent exit sharing.
+	ExitCaps     *ClientExitCaps
+	ExitEnabled  atomic.Bool
+	ExitInflight atomic.Int64
+
+	streamSem chan struct{}
+}
+
+func (s *Session) initStreams(max int) {
+	if s == nil || max <= 0 {
+		return
+	}
+	s.streamSem = make(chan struct{}, max)
+}
+
+func (s *Session) tryAcquireStream() bool {
+	if s == nil {
+		return false
+	}
+	return tryAcquireSem(s.streamSem)
+}
+
+func (s *Session) releaseStream() {
+	if s == nil {
+		return
+	}
+	releaseSem(s.streamSem)
 }
 
 type SessionManager struct {
@@ -63,6 +92,20 @@ func (m *SessionManager) CountByRole(role string) int {
 	n := 0
 	for _, s := range m.sessions {
 		if s.Role == role {
+			n++
+		}
+	}
+	return n
+}
+
+// CountExitCapable returns how many connected sessions currently advertise
+// and enable client/agent exit sharing.
+func (m *SessionManager) CountExitCapable() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.ExitCaps != nil && s.ExitEnabled.Load() {
 			n++
 		}
 	}

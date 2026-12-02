@@ -27,19 +27,21 @@ var errNoNodesAvailable = errors.New("no nodes available")
 
 // nodePool represents a connection to a single node, managing its yamux session.
 type nodePool struct {
-	addr string
-	mu   sync.RWMutex
-	mux  *yamux.Session
-	rtt  time.Duration
-	err  error
+	addr   string
+	mu     sync.RWMutex
+	mux    *yamux.Session
+	rtt    time.Duration
+	err    error
+	exitV2 bool
 }
 
-func (n *nodePool) setSession(mux *yamux.Session, rtt time.Duration) {
+func (n *nodePool) setSession(mux *yamux.Session, rtt time.Duration, exitV2 bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.mux = mux
 	n.rtt = rtt
 	n.err = nil
+	n.exitV2 = exitV2
 }
 
 func (n *nodePool) clearSession(err error) {
@@ -53,6 +55,12 @@ func (n *nodePool) snapshot() (*yamux.Session, time.Duration, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.mux, n.rtt, n.err
+}
+
+func (n *nodePool) supportsExit() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.exitV2
 }
 
 // MultiNodeDialer manages connections to multiple nodes and implements TargetDialer.
@@ -72,6 +80,10 @@ type MultiNodeDialer struct {
 	maxNodes int
 	strategy string
 	rr       uint64 // atomic counter for round-robin
+
+	exitMu     sync.RWMutex
+	exitServer *ExitServer
+	exitCaps   ClientExitCaps
 }
 
 // NewMultiNodeDialer creates a dialer that connects to all configured nodes.
@@ -84,6 +96,13 @@ func NewMultiNodeDialer(s *Settings, priv ed25519.PrivateKey, logger *log.Logger
 		nodes:    map[string]*nodePool{},
 		maxNodes: s.PeerMax,
 		strategy: s.effectiveNodeStrategy(),
+		exitCaps: ClientExitCaps{
+			V:            1,
+			ServeExit:    s.ServeExit,
+			MaxStreams:   s.ServeExitMaxStreams,
+			AllowPrivate: s.ServeExitAllowPrivate,
+			AllowOnion:   s.ServeExitAllowOnion,
+		},
 	}
 	if m.maxNodes <= 0 {
 		m.maxNodes = 64
@@ -92,6 +111,64 @@ func NewMultiNodeDialer(s *Settings, priv ed25519.PrivateKey, logger *log.Logger
 		m.addNodeLocked(addr)
 	}
 	return m
+}
+
+// SetExitServer attaches the local exit server. When set, each new node
+// session also accepts reverse exit streams.
+func (m *MultiNodeDialer) SetExitServer(server *ExitServer) {
+	m.exitMu.Lock()
+	m.exitServer = server
+	if server != nil {
+		m.exitCaps.ServeExit = server.Enabled()
+	}
+	m.exitMu.Unlock()
+}
+
+func (m *MultiNodeDialer) currentExitCaps() ClientExitCaps {
+	m.exitMu.RLock()
+	defer m.exitMu.RUnlock()
+	return m.exitCaps
+}
+
+func (m *MultiNodeDialer) setExitCaps(caps ClientExitCaps) {
+	m.exitMu.Lock()
+	m.exitCaps = caps
+	m.exitMu.Unlock()
+}
+
+// BroadcastExitState tells every node that accepted the v2 client handshake
+// that the local exit preference changed.
+func (m *MultiNodeDialer) BroadcastExitState(enabled bool) {
+	caps := m.currentExitCaps()
+	caps.ServeExit = enabled
+	m.setExitCaps(caps)
+
+	m.mu.RLock()
+	nodes := make([]*nodePool, 0, len(m.nodes))
+	for _, node := range m.nodes {
+		nodes = append(nodes, node)
+	}
+	m.mu.RUnlock()
+	for _, node := range nodes {
+		if !node.supportsExit() {
+			continue
+		}
+		mux, _, _ := node.snapshot()
+		if mux == nil {
+			continue
+		}
+		go func(mux *yamux.Session) {
+			stream, err := openStreamWithTimeout(mux, 10*time.Second)
+			if err != nil {
+				return
+			}
+			defer stream.Close()
+			stream.SetDeadline(time.Now().Add(10 * time.Second))
+			if err := writeExitControl(stream, enabled); err != nil {
+				return
+			}
+		}(mux)
+	}
 }
 
 func normalizeNodeAddr(addr string) string {
@@ -198,8 +275,25 @@ func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
 
 		start := time.Now()
 		conn, err := dialTLSAddr(m.settings, n.addr)
+		usedExit := false
 		if err == nil {
-			err = peerHandshake(conn, m.priv, connRequest, handshakeTimeout)
+			caps := m.currentExitCaps()
+			err = peerHandshake(conn, m.priv, connClientExit, m.settings.handshakeTimeout())
+			if err == nil {
+				if capErr := writeClientExitCaps(conn, caps); capErr == nil {
+					usedExit = true
+				} else {
+					err = capErr
+				}
+			} else if handshakeStatus(err, 5) {
+				// Old node: fall back to the legacy request connection type.
+				conn.Close()
+				conn = nil
+				conn, err = dialTLSAddr(m.settings, n.addr)
+				if err == nil {
+					err = peerHandshake(conn, m.priv, connRequest, m.settings.handshakeTimeout())
+				}
+			}
 		}
 		var mux *yamux.Session
 		if err == nil {
@@ -223,9 +317,19 @@ func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
 		}
 
 		rtt := time.Since(start)
-		n.setSession(mux, rtt)
-		m.logger.Printf("connected to node %s (rtt=%s)", n.addr, rtt.Round(time.Millisecond))
+		n.setSession(mux, rtt, usedExit)
+		m.logger.Printf("connected to node %s (rtt=%s exit_v2=%t)", n.addr, rtt.Round(time.Millisecond), usedExit)
 		backoff = time.Second
+
+		if usedExit {
+			if server := m.currentExitServer(); server != nil {
+				m.wg.Add(1)
+				go func() {
+					defer m.wg.Done()
+					server.serve(ctx, mux)
+				}()
+			}
+		}
 
 		select {
 		case <-ctx.Done():
@@ -236,6 +340,44 @@ func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
 			m.logger.Printf("node %s disconnected", n.addr)
 		}
 	}
+}
+
+func handshakeStatus(err error, code byte) bool {
+	var rejected *handshakeRejectedError
+	return errors.As(err, &rejected) && rejected.Code == code
+}
+
+func (m *MultiNodeDialer) currentExitServer() *ExitServer {
+	m.exitMu.RLock()
+	defer m.exitMu.RUnlock()
+	return m.exitServer
+}
+
+// ConnectedNodes returns how many nodes currently have a live session.
+func (m *MultiNodeDialer) ConnectedNodes() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, node := range m.nodes {
+		if mux, _, _ := node.snapshot(); mux != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// ExitNodes returns how many live nodes accepted the exit-capable handshake.
+func (m *MultiNodeDialer) ExitNodes() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, node := range m.nodes {
+		mux, _, _ := node.snapshot()
+		if mux != nil && node.supportsExit() {
+			n++
+		}
+	}
+	return n
 }
 
 // DialTarget implements TargetDialer. It selects a node based on the configured

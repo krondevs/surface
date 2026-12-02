@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -17,8 +18,10 @@ import (
 )
 
 const (
-	connRegister byte = 1
-	connRequest  byte = 2
+	connRegister   byte = 1
+	connRequest    byte = 2
+	connClientExit byte = 6
+	connAgentExit  byte = 7
 
 	handshakeTimeout = 15 * time.Second
 )
@@ -27,6 +30,20 @@ var (
 	errAuthFailed = errors.New("authentication failed")
 	errRejected   = errors.New("connection rejected")
 )
+
+// handshakeRejectedError preserves the node status byte so callers can tell an
+// unknown connection type (status 5) from an authentication failure.
+type handshakeRejectedError struct {
+	Code byte
+}
+
+func (e *handshakeRejectedError) Error() string {
+	return fmt.Sprintf("connection rejected (status %d)", e.Code)
+}
+
+func (e *handshakeRejectedError) Is(target error) bool {
+	return target == errRejected
+}
 
 type ServiceDeclaration struct {
 	VirtualPort int    `json:"virtual_port"`
@@ -79,7 +96,7 @@ func peerHandshake(conn net.Conn, priv ed25519.PrivateKey, ctype byte, timeout t
 		return err
 	}
 	if status[0] != 0 {
-		return errRejected
+		return &handshakeRejectedError{Code: status[0]}
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,9 +25,12 @@ type PeerManager struct {
 
 	peersLimiter *ipRateLimiter
 	nodesLimiter *ipRateLimiter
+	callbackSem  chan struct{}
 
 	knownMu   sync.Mutex
 	knownKeys map[string]string
+
+	callbackDrops atomic.Uint64
 }
 
 func NewPeerManager(s *Settings, registry *Registry, identity ed25519.PrivateKey, logger *log.Logger) *PeerManager {
@@ -38,6 +42,7 @@ func NewPeerManager(s *Settings, registry *Registry, identity ed25519.PrivateKey
 		logger:       logger,
 		peersLimiter: newIPRateLimiter(20 * time.Second),
 		nodesLimiter: newIPRateLimiter(30 * time.Second),
+		callbackSem:  make(chan struct{}, s.peerCallbackConcurrency()),
 		knownKeys:    map[string]string{},
 	}
 }
@@ -117,7 +122,7 @@ func (m *PeerManager) announceTo(ctx context.Context, addr, source string) error
 	} else {
 		conn.SetDeadline(time.Now().Add(peerConnectTimeout + peerIOTimeout))
 	}
-	if err := peerHandshake(conn, m.identity, connNode, handshakeTimeout); err != nil {
+	if err := peerHandshake(conn, m.identity, connNode, m.settings.handshakeTimeout()); err != nil {
 		return err
 	}
 	conn.SetDeadline(time.Now().Add(peerAnnounceTimeout))
@@ -197,9 +202,29 @@ func (m *PeerManager) mergePeers(ctx context.Context, peers []PeerInfo, source s
 		}
 		verified++
 		if err := m.verifyAndStore(ctx, pub, addr, source); err != nil {
+			if err == errPeerBusy {
+				continue
+			}
 			m.logger.Printf("peer callback %s (%s) failed: %v", peer.PublicKey, addr, err)
 			m.registry.MarkPeerFailure(peer.PublicKey)
 		}
+	}
+}
+
+func (m *PeerManager) tryAcquireCallback() bool {
+	if m == nil {
+		return true
+	}
+	if !tryAcquireSem(m.callbackSem) {
+		m.callbackDrops.Add(1)
+		return false
+	}
+	return true
+}
+
+func (m *PeerManager) releaseCallback() {
+	if m != nil {
+		releaseSem(m.callbackSem)
 	}
 }
 
@@ -208,6 +233,10 @@ func (m *PeerManager) verifyAndStore(ctx context.Context, pub ed25519.PublicKey,
 	if key == m.publicKey {
 		return nil
 	}
+	if !m.tryAcquireCallback() {
+		return errPeerBusy
+	}
+	defer m.releaseCallback()
 	if _, err := m.registry.FindPeer(key); err != nil {
 		if count, countErr := m.registry.CountPeers(false); countErr == nil && count >= peerDBMax {
 			return errPeerStoreFull
@@ -244,7 +273,7 @@ func (m *PeerManager) verifyCallback(ctx context.Context, pub ed25519.PublicKey,
 	} else {
 		conn.SetDeadline(time.Now().Add(peerConnectTimeout + peerIOTimeout))
 	}
-	if err := peerHandshake(conn, m.identity, connNode, handshakeTimeout); err != nil {
+	if err := peerHandshake(conn, m.identity, connNode, m.settings.handshakeTimeout()); err != nil {
 		return err
 	}
 	conn.SetDeadline(time.Now().Add(peerIOTimeout))
@@ -343,7 +372,12 @@ func (m *PeerManager) handleAnnounce(conn net.Conn, env peerEnvelope, peerPub ed
 		m.logger.Printf("peer announce address rejected: %v", err)
 		return
 	}
-	if err := m.verifyAndStore(context.Background(), peerPub, addr, "announce"); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), peerConnectTimeout+peerIOTimeout)
+	defer cancel()
+	if err := m.verifyAndStore(ctx, peerPub, addr, "announce"); err != nil {
+		if err == errPeerBusy {
+			return
+		}
 		m.logger.Printf("peer announce %s (%s) failed verification: %v", msg.PublicKey, addr, err)
 		m.registry.MarkPeerFailure(msg.PublicKey)
 		return
@@ -557,7 +591,7 @@ func (d *PeerDiscovery) fetch(ctx context.Context, addr string) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(peerConnectTimeout + peerIOTimeout))
-	if err := peerHandshake(conn, d.key, connPeers, handshakeTimeout); err != nil {
+	if err := peerHandshake(conn, d.key, connPeers, d.settings.handshakeTimeout()); err != nil {
 		return
 	}
 	conn.SetDeadline(time.Now().Add(peerIOTimeout))
@@ -753,6 +787,7 @@ var (
 	errPeerTimestamp         = &peerError{"peer timestamp out of range"}
 	errPeerAddress           = &peerError{"peer address missing"}
 	errPeerStoreFull         = &peerError{"peer store is full"}
+	errPeerBusy              = &peerError{"peer callback concurrency limit reached"}
 )
 
 type peerError struct{ msg string }

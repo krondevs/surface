@@ -416,6 +416,10 @@ Statistics are self-reported. The ed25519 signature proves which node sent the
 sample, not that the traffic is real. See [`page/README.md`](page/README.md) for
 the server, storage, API and deployment details.
 
+The self-indexed search engine for `.surface` and `.onion` services lives in
+[`search/`](search/README.md). It is a separate Go service with its own embedded
+UI and a single external `settings.json`.
+
 ### Internet exit: clearnet and onion routing
 
 By default the node connects directly to clearnet sites and uses Tor **only** for `.onion`:
@@ -448,6 +452,66 @@ connectivity if that proxy is down, but it never applies to `.onion`.
 Notes: Tor usually **increases** latency (the benefit is anonymity, not speed); many sites block Tor
 exits with captchas; the transport is TCP-only. For extra hardening, firewall the VPS so its only
 outbound traffic is to the tunnel and to Tor.
+
+### Client and agent exits: sharing residential IPs
+
+A node can use connected clients or agents as clearnet exits instead of always showing the VPS IP.
+The node opens a reverse yamux stream over the existing TLS session; the peer validates the
+destination, resolves it locally and connects to the Internet from its own network. This works
+behind NAT and needs no inbound port.
+
+```json
+{
+  "exit_policy": "prefer_clients",
+  "client_exit_strategy": "round_robin",
+  "client_exit_allow_private": false,
+  "client_exit_allow_onion": false,
+  "client_exit_exclude_requester": true,
+  "client_exit_max_streams": 32,
+  "client_exit_cooldown_seconds": 30
+}
+```
+
+- `exit_policy`: `direct` (unchanged), `prefer_clients` (use peers when available, otherwise the
+  VPS) or `only_clients` (fail if no peer is available).
+- Only authenticated clients/agents that opt in with `serve_exit: true` are eligible.
+- `.surface` never uses this path (it is end-to-end encrypted to the agent); `.onion` always uses
+  the node's Tor proxy and is never sent to a peer.
+- Private, loopback, link-local, CGNAT and local names are blocked by default. The peer validates
+  every resolved IP, not just the hostname, to prevent LAN scanning and DNS rebinding.
+- A peer can be allowlisted or denied with `client_exit_allowed_keys` / `client_exit_denied_keys`.
+
+On the contributing side:
+
+```json
+{
+  "serve_exit": true,
+  "serve_exit_max_streams": 16,
+  "serve_exit_allow_private": false,
+  "serve_exit_allow_onion": false,
+  "control_listen": "127.0.0.1:9293",
+  "control_token_file": "keys/control.token"
+}
+```
+
+> **Privacy and legal warning**: an exit peer sees the destination domain, traffic volume and
+> timing. HTTPS protects the content from the peer, but plain HTTP is readable and modifiable. The
+> peer's IP is visible to the destination and the peer may be legally responsible for the relayed
+> traffic. `.surface` remains end-to-end encrypted; `.onion` never uses this path.
+
+**Browser default**: the Windows and Linux SURFACE browsers set `serve_exit: true` for new and
+existing data directories. The home page shows a contribution panel with a live chart and a switch
+to pause it. CLI and Android/Termux clients stay opt-in (`false`). The panel talks to the local
+control API on `127.0.0.1:9293` with a token in `keys/control.token`; the browser proxies
+`surface://home/api/*` so the page never sees the token.
+
+The browser also upgrades clearnet `http://` URLs to HTTPS by default. It **never** rewrites
+`.surface`, `.onion`, localhost, loopback, private addresses or `.surface` aliases, because those
+services speak HTTP over the tunnel. Set `SURFACE_HTTPS_ONLY=0` to disable the upgrade.
+
+Clients, agents and combined instances report aggregate traffic and exit contribution to
+`https://surfaceproject.org/trafic` (role included). Contributor totals are aggregated separately
+from node series; their IP is not published.
 
 ### Peer discovery
 
@@ -640,6 +704,14 @@ still work for clearnet through a new node, but cannot access `.surface` service
   `node.crt` + `node.key` with the node; only `node_addr`/`node_addrs` need updating.
 - **TCP only.** The proxy implements SOCKS5 CONNECT and HTTP CONNECT/absolute-URI. UDP/QUIC is not
   supported.
+- **Local anti-DoS limits.** Nodes cap concurrent connections (global and per IP), streams (per
+  session and global), agent services/sessions and peer callbacks. Request headers, handshakes,
+  virtual-port reads and idle pipes have deadlines. Defaults are intentionally high and can be tuned
+  with `max_connections`, `max_connections_per_ip`, `max_streams_per_session`,
+  `max_streams_global`, `max_services_per_agent`, `max_agent_sessions`,
+  `request_header_timeout_seconds`, `handshake_timeout_seconds`,
+  `virtual_port_timeout_seconds`, `e2e_handshake_timeout_seconds`,
+  `stream_idle_timeout_seconds` and `peer_callback_concurrency`.
 - **Close the network** by authorizing keys with `surface node allow ... --role agent|client`.
 
 ---
@@ -701,6 +773,8 @@ tunnel.go sessions.go TLS + yamux transport, handshake, session manager
 protocol.go         stream protocol v2 (request/response metadata)
 e2e.go              Noise E2E, ed25519↔X25519, AEAD framing
 multinode.go        multi-node pool, selection strategies, failover
+clientexit.go clientexit_pool.go clientexit_server.go  client/agent exit sharing
+control.go          local control API and home-page contribution toggle
 node.go              node role: listener, routing, internet exit
 agent.go             agent role: identities, registration, reverse tunnels
 client.go proxy.go socks5.go httpproxy.go exit.go  local proxy and forwarding
@@ -709,6 +783,7 @@ health.go assets.go  health endpoint and embedded assets
 surface_test.go e2e_test.go  unit, end-to-end and crypto tests
 docs/                threat model, cryptography and wire protocol
 page/                official site, /nodes dashboard and stats collector
+search/              self-indexed .surface/.onion search engine (single binary)
 SECURITY.md          vulnerability reporting, scope and hardening checklist
 scripts/             build.sh, build-android.sh
 ```

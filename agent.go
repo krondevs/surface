@@ -93,8 +93,29 @@ func runAgentWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger,
 	}
 
 	pools := make([]*agentNodePool, 0, len(identities))
-	for _, identity := range identities {
-		pools = append(pools, newAgentNodePool(ctx, s, logger, identity))
+	agentStreams := make(chan struct{}, s.maxStreamsGlobal())
+	agentMeter := s.Meter
+	if agentMeter == nil {
+		agentMeter = NewTrafficMeter()
+	}
+	var agentExit *ExitServer
+	if s.ServeExit && s.Role == "agent" {
+		exitDialer, err := NewInternetDialer(s.DNServers, "", s.OnionProxy, false, logger)
+		if err != nil {
+			return err
+		}
+		agentExit = NewExitServer(s, exitDialer, agentMeter, logger)
+	}
+	for i, identity := range identities {
+		var identityExit *ExitServer
+		if i == 0 {
+			identityExit = agentExit
+		}
+		pools = append(pools, newAgentNodePool(ctx, s, logger, identity, agentMeter, identityExit, agentStreams))
+	}
+	if s.Role == "agent" && len(identities) > 0 {
+		statsReporter := NewRoleStatsReporter(s, logger, identities[0].priv, "agent", agentMeter, nil)
+		go statsReporter.Run(ctx)
 	}
 	addPeer := func(addr string) {
 		for _, pool := range pools {
@@ -119,23 +140,29 @@ func runAgentWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger,
 }
 
 type agentNodePool struct {
-	ctx      context.Context
-	settings *Settings
-	logger   *log.Logger
-	identity *agentIdentity
+	ctx        context.Context
+	settings   *Settings
+	logger     *log.Logger
+	identity   *agentIdentity
+	meter      *TrafficMeter
+	exitServer *ExitServer
+	streams    chan struct{}
 
 	mu    sync.Mutex
 	addrs map[string]bool
 	wg    sync.WaitGroup
 }
 
-func newAgentNodePool(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity) *agentNodePool {
+func newAgentNodePool(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, meter *TrafficMeter, exitServer *ExitServer, streams chan struct{}) *agentNodePool {
 	return &agentNodePool{
-		ctx:      ctx,
-		settings: s,
-		logger:   logger,
-		identity: identity,
-		addrs:    map[string]bool{},
+		ctx:        ctx,
+		settings:   s,
+		logger:     logger,
+		identity:   identity,
+		meter:      meter,
+		exitServer: exitServer,
+		streams:    streams,
+		addrs:      map[string]bool{},
 	}
 }
 
@@ -154,22 +181,29 @@ func (p *agentNodePool) Add(addr string) {
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		agentNodeLoop(p.ctx, p.settings, p.logger, p.identity, addr)
+		agentNodeLoop(p.ctx, p.settings, p.logger, p.identity, p.meter, p.streams, addr)
 	}()
+	if p.exitServer != nil {
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			agentExitLoop(p.ctx, p.settings, p.logger, p.identity, p.exitServer, addr)
+		}()
+	}
 }
 
 func (p *agentNodePool) Wait() {
 	p.wg.Wait()
 }
 
-func agentNodeLoop(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, addr string) {
+func agentNodeLoop(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, meter *TrafficMeter, streams chan struct{}, addr string) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		if err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, addr); err != nil {
+		if err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, meter, streams, addr); err != nil {
 			logger.Printf("agent[%s] node %s session ended: %v", identity.name, addr, err)
 		}
 		select {
@@ -178,6 +212,73 @@ func agentNodeLoop(ctx context.Context, s *Settings, logger *log.Logger, identit
 		case <-time.After(5 * time.Second):
 		}
 	}
+}
+
+func agentExitLoop(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, exitServer *ExitServer, addr string) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if err := agentExitSession(ctx, s, logger, identity, exitServer, addr); err != nil {
+			wait := 5 * time.Second
+			if handshakeStatus(err, 5) {
+				// Old node: it does not understand connAgentExit. Keep the normal
+				// agent registration alive and retry infrequently.
+				logger.Printf("agent[%s] node %s does not support exit sessions; retrying later", identity.name, addr)
+				wait = 10 * time.Minute
+			} else {
+				logger.Printf("agent[%s] exit node %s session ended: %v", identity.name, addr, err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func agentExitSession(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, exitServer *ExitServer, addr string) error {
+	conn, err := dialTLSAddr(s, addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := peerHandshake(conn, identity.priv, connAgentExit, s.handshakeTimeout()); err != nil {
+		return err
+	}
+	caps := ClientExitCaps{
+		V:            1,
+		ServeExit:    true,
+		MaxStreams:   s.ServeExitMaxStreams,
+		AllowPrivate: s.ServeExitAllowPrivate,
+		AllowOnion:   s.ServeExitAllowOnion,
+	}
+	conn.SetWriteDeadline(time.Now().Add(s.handshakeTimeout()))
+	if err := writeClientExitCaps(conn, caps); err != nil {
+		return err
+	}
+	conn.SetWriteDeadline(time.Time{})
+	mux, err := yamux.Client(conn, yamuxConfig())
+	if err != nil {
+		return err
+	}
+	logger.Printf("agent[%s] exit session on %s", identity.name, addr)
+	go func() {
+		<-ctx.Done()
+		mux.Close()
+	}()
+	exitServer.serve(ctx, mux)
+	mux.Close()
+	return nil
 }
 
 func checkTargets(logger *log.Logger, identity *agentIdentity) {
@@ -191,19 +292,21 @@ func checkTargets(logger *log.Logger, identity *agentIdentity) {
 	}
 }
 
-func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed25519.PrivateKey, name string, declarations []ServiceDeclaration, targets map[int]string, addr string) error {
+func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed25519.PrivateKey, name string, declarations []ServiceDeclaration, targets map[int]string, meter *TrafficMeter, streams chan struct{}, addr string) error {
 	conn, err := dialTLSAddr(s, addr)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	if err := peerHandshake(conn, priv, connRegister, handshakeTimeout); err != nil {
+	if err := peerHandshake(conn, priv, connRegister, s.handshakeTimeout()); err != nil {
 		return err
 	}
+	conn.SetWriteDeadline(time.Now().Add(s.handshakeTimeout()))
 	if err := writeRegistration(conn, Registration{Name: name, Services: declarations, E2E: true, Protocol: 2}); err != nil {
 		return err
 	}
+	conn.SetWriteDeadline(time.Time{})
 	mux, err := yamux.Server(conn, yamuxConfig())
 	if err != nil {
 		return err
@@ -215,17 +318,32 @@ func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed2
 		mux.Close()
 	}()
 
+	sessionSem := make(chan struct{}, s.maxStreamsPerSession())
 	for {
 		stream, err := mux.Accept()
 		if err != nil {
 			return err
 		}
-		go agentServeStream(stream, targets, priv, name)
+		if !tryAcquireSem(sessionSem) {
+			stream.Close()
+			continue
+		}
+		if !tryAcquireSem(streams) {
+			releaseSem(sessionSem)
+			stream.Close()
+			continue
+		}
+		go func() {
+			defer releaseSem(sessionSem)
+			defer releaseSem(streams)
+			agentServeStream(stream, targets, priv, name, meter, s)
+		}()
 	}
 }
 
-func agentServeStream(stream net.Conn, targets map[int]string, priv ed25519.PrivateKey, name string) {
+func agentServeStream(stream net.Conn, targets map[int]string, priv ed25519.PrivateKey, name string, meter *TrafficMeter, s *Settings) {
 	defer stream.Close()
+	stream.SetReadDeadline(time.Now().Add(s.virtualPortTimeout()))
 	port, err := readVirtualPort(stream)
 	if err != nil {
 		return
@@ -234,13 +352,15 @@ func agentServeStream(stream net.Conn, targets map[int]string, priv ed25519.Priv
 	if !ok {
 		return
 	}
+	stream.SetDeadline(time.Now().Add(s.e2eHandshakeTimeout()))
 	secure, err := acceptE2E(stream, priv, name, port)
 	if err != nil {
 		return
 	}
-	conn, err := net.Dial("tcp", target)
+	stream.SetDeadline(time.Time{})
+	conn, err := net.DialTimeout("tcp", target, 10*time.Second)
 	if err != nil {
 		return
 	}
-	pipe(secure, conn)
+	pipeMeteredIdle(secure, conn, meter, TrafficSurface, s.streamIdleTimeout())
 }

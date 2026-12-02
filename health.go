@@ -21,15 +21,25 @@ func startHealthServer(listen string, node *Node, logger *log.Logger) {
 			status = "error"
 			message = peerErr.Error()
 		}
+		peerDrops := uint64(0)
+		if node.peers != nil {
+			peerDrops = node.peers.callbackDrops.Load()
+		}
 		payload := map[string]any{
 			"status":  status,
 			"message": message,
 			"data": map[string]any{
-				"services_online": online,
-				"agents":          node.sessions.CountByRole("agent"),
-				"clients":         node.sessions.CountByRole("client"),
-				"peers_verified":  verifiedPeers,
-				"time":            time.Now().UTC().Format(time.RFC3339),
+				"services_online":         online,
+				"agents":                  node.sessions.CountByRole("agent"),
+				"clients":                 node.sessions.CountByRole("client"),
+				"exit_clients":            node.sessions.CountExitCapable(),
+				"peers_verified":          verifiedPeers,
+				"rejected_connections":    node.counters.rejectedConnections.Load(),
+				"rejected_streams":        node.counters.rejectedStreams.Load(),
+				"rejected_agents":         node.counters.rejectedAgents.Load(),
+				"peer_callbacks_dropped":  peerDrops,
+				"request_header_timeouts": node.counters.headerTimeouts.Load(),
+				"time":                    time.Now().UTC().Format(time.RFC3339),
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")

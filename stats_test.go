@@ -17,6 +17,8 @@ func TestTrafficMeter(t *testing.T) {
 	meter.Add(TrafficSurface, false, 200)
 	meter.Add(TrafficExit, true, 300)
 	meter.Add(TrafficExit, false, 400)
+	meter.Add(TrafficExitServed, true, 500)
+	meter.Add(TrafficExitServed, false, 600)
 
 	got := meter.Snapshot()
 	if got.Ingress != 400 || got.Egress != 600 {
@@ -27,6 +29,9 @@ func TestTrafficMeter(t *testing.T) {
 	}
 	if got.ExitIngress != 300 || got.ExitEgress != 400 || got.Exit() != 700 {
 		t.Fatalf("unexpected exit counters: %+v", got)
+	}
+	if got.ExitServedIngress != 500 || got.ExitServedEgress != 600 || got.ExitServed() != 1100 {
+		t.Fatalf("unexpected served exit counters: %+v", got)
 	}
 	if got.Total() != 1000 {
 		t.Fatalf("unexpected total: %d", got.Total())

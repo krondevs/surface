@@ -17,22 +17,25 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
 
 const (
-	statsProtocolVersion = 1
-	statsUserAgent       = "surface-stats/1"
-	statsRequestTimeout  = 12 * time.Second
-	statsMaxResponseBody = 16 << 10
+	statsProtocolVersion    = 1
+	statsContributorVersion = 2
+	statsUserAgent          = "surface-stats/1"
+	statsRequestTimeout     = 12 * time.Second
+	statsMaxResponseBody    = 16 << 10
 )
 
-// StatsSample is signed by the node key. NodeID is the public key itself, so
-// the server can verify the payload without a registration step.
+// StatsSample is signed by the participant key. NodeID is the public key
+// itself, so the server can verify the payload without a registration step.
 type StatsSample struct {
 	V               int             `json:"v"`
 	NodeID          string          `json:"node_id"`
+	Role            string          `json:"role,omitempty"`
 	Nickname        string          `json:"nickname,omitempty"`
 	AdvertiseAddr   string          `json:"advertise_addr,omitempty"`
 	PublicIP        string          `json:"public_ip,omitempty"`
@@ -62,27 +65,52 @@ type StatsReporter struct {
 	logger   *log.Logger
 	priv     ed25519.PrivateKey
 	nodeID   string
+	role     string
+	meter    *TrafficMeter
+	dialer   TargetDialer
 
 	sessionID string
 	started   time.Time
 	seq       uint64
 
 	lastObservedIP string
+	lastReport     atomic.Int64
+	lastOK         atomic.Bool
 
 	primaryClient *http.Client
 	surfaceClient *http.Client
 }
 
 func NewStatsReporter(node *Node, s *Settings, logger *log.Logger, priv ed25519.PrivateKey) *StatsReporter {
-	if node != nil && node.stats == nil {
-		node.stats = NewTrafficMeter()
+	var meter *TrafficMeter
+	if node != nil {
+		meter = node.stats
+	}
+	r := newStatsReporter(s, logger, priv, "node", meter, nil)
+	r.node = node
+	return r
+}
+
+func NewRoleStatsReporter(s *Settings, logger *log.Logger, priv ed25519.PrivateKey, role string, meter *TrafficMeter, dialer TargetDialer) *StatsReporter {
+	return newStatsReporter(s, logger, priv, role, meter, dialer)
+}
+
+func newStatsReporter(s *Settings, logger *log.Logger, priv ed25519.PrivateKey, role string, meter *TrafficMeter, dialer TargetDialer) *StatsReporter {
+	if meter == nil {
+		meter = NewTrafficMeter()
+	}
+	if role == "" {
+		role = "node"
 	}
 	r := &StatsReporter{
-		node:      node,
+		node:      nil,
 		settings:  s,
 		logger:    logger,
 		priv:      priv,
 		nodeID:    PublicKeyString(priv.Public().(ed25519.PublicKey)),
+		role:      role,
+		meter:     meter,
+		dialer:    dialer,
 		sessionID: newStatsSessionID(),
 		started:   time.Now(),
 	}
@@ -112,6 +140,19 @@ func NewStatsReporter(node *Node, s *Settings, logger *log.Logger, priv ed25519.
 	}
 	r.surfaceClient = &http.Client{Timeout: statsRequestTimeout, Transport: transport}
 	return r
+}
+
+// Status returns the last successful report time and whether the last attempt
+// succeeded.
+func (r *StatsReporter) Status() (time.Time, bool) {
+	if r == nil {
+		return time.Time{}, false
+	}
+	ts := r.lastReport.Load()
+	if ts <= 0 {
+		return time.Time{}, r.lastOK.Load()
+	}
+	return time.Unix(0, ts), r.lastOK.Load()
 }
 
 func newStatsSessionID() string {
@@ -171,14 +212,36 @@ func (r *StatsReporter) Run(ctx context.Context) {
 }
 
 func (r *StatsReporter) send(ctx context.Context) error {
+	err := r.sendOnce(ctx)
+	r.lastOK.Store(err == nil)
+	if err == nil {
+		r.lastReport.Store(time.Now().UnixNano())
+	}
+	return err
+}
+
+func (r *StatsReporter) sendOnce(ctx context.Context) error {
 	r.seq++
 	counters := TrafficCounters{}
-	if r.node != nil {
+	if r.meter != nil {
+		counters = r.meter.Snapshot()
+	} else if r.node != nil && r.node.stats != nil {
 		counters = r.node.stats.Snapshot()
 	}
+	role := r.role
+	version := statsProtocolVersion
+	if role == "node" {
+		// Keep node samples byte-compatible with older stats servers.
+		role = ""
+	} else {
+		// Version 2 tells older servers to reject contributor samples cleanly
+		// instead of failing signature verification on unknown counters.
+		version = statsContributorVersion
+	}
 	sample := StatsSample{
-		V:               statsProtocolVersion,
+		V:               version,
 		NodeID:          r.nodeID,
+		Role:            role,
 		Nickname:        sanitizeNickname(r.settings.StatsNickname),
 		AdvertiseAddr:   strings.TrimSpace(r.settings.AdvertiseAddr),
 		PublicIP:        r.publicIP(),
@@ -270,8 +333,11 @@ func (r *StatsReporter) dialSurface(ctx context.Context, network, addr string) (
 	if err != nil || port <= 0 {
 		return nil, fmt.Errorf("stats: invalid surface port %q", portStr)
 	}
+	if r.dialer != nil {
+		return r.dialer.DialTarget(host, port)
+	}
 	if r.node == nil {
-		return nil, errors.New("stats: surface fallback requires a running node")
+		return nil, errors.New("stats: surface fallback requires a client or running node")
 	}
 
 	type result struct {

@@ -105,6 +105,13 @@ discussion if you have a concrete proposal.
   can drop, delay or refuse connections.
 - **Clearnet plain HTTP is readable and modifiable by the node.** HTTPS protects
   content; the node always sees the destination host.
+- **Client/agent exit sharing moves that trust to the exit peer.** With
+  `exit_policy: prefer_clients` or `only_clients`, the exit peer sees
+  destinations and plain HTTP, can block or tamper with it, and its IP is
+  exposed to the destination. It may also be legally responsible for relayed
+  traffic. The browser enables this by default on Windows/Linux with a switch;
+  CLI and Android stay opt-in. `.surface` and `.onion` never use peer exits.
+  Exit peers must block private ranges after DNS resolution.
 - **`node_auth: "none"` does not authenticate the node.** An active attacker can
   impersonate or redirect a node. `.surface` content stays confidential and
   bound to the agent key, but availability and clearnet exit selection are not
@@ -144,6 +151,12 @@ For operators:
 - back up `identity/` and `keys/` with mode `0600`, and never commit them,
 - run the daemon as an unprivileged user with a read-only filesystem except its
   data directory,
+- keep the anti-DoS defaults or tune them to your expected load:
+  `max_connections`, `max_connections_per_ip`, `max_streams_per_session`,
+  `max_streams_global`, `max_services_per_agent`, `max_agent_sessions`,
+  `request_header_timeout_seconds`, `handshake_timeout_seconds`,
+  `virtual_port_timeout_seconds`, `e2e_handshake_timeout_seconds`,
+  `stream_idle_timeout_seconds` and `peer_callback_concurrency`,
 - rotate keys by creating a new identity directory and re-registering; there is
   no in-place rotation command yet.
 

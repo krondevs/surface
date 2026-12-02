@@ -20,6 +20,12 @@ type Settings struct {
 	DBName  string `json:"db_name"`
 	LogFile string `json:"log_file"`
 
+	// ConfigPath is the file this configuration was loaded from. It is not part
+	// of the JSON document.
+	ConfigPath string `json:"-"`
+	// Meter is shared by the client and agent parts of a combined process.
+	Meter *TrafficMeter `json:"-"`
+
 	TunnelListen            string   `json:"tunnel_listen"`
 	ProxyListen             string   `json:"proxy_listen"`
 	HealthListen            string   `json:"health_listen"`
@@ -31,6 +37,25 @@ type Settings struct {
 	DNServers               []string `json:"dns_servers"`
 	HeartbeatTimeoutSeconds int      `json:"heartbeat_timeout_seconds"`
 	AllowedAgents           []string `json:"allowed_agents"`
+
+	// Client exit sharing.
+	ExitPolicy                 string   `json:"exit_policy"`
+	ClientExitStrategy         string   `json:"client_exit_strategy"`
+	ClientExitAllowPrivate     bool     `json:"client_exit_allow_private"`
+	ClientExitAllowOnion       bool     `json:"client_exit_allow_onion"`
+	ClientExitExcludeRequester *bool    `json:"client_exit_exclude_requester,omitempty"`
+	ClientExitMaxStreams       int      `json:"client_exit_max_streams"`
+	ClientExitAllowedKeys      []string `json:"client_exit_allowed_keys"`
+	ClientExitDeniedKeys       []string `json:"client_exit_denied_keys"`
+	ClientExitCooldownSeconds  int      `json:"client_exit_cooldown_seconds"`
+
+	ServeExit             bool `json:"serve_exit"`
+	ServeExitMaxStreams   int  `json:"serve_exit_max_streams"`
+	ServeExitAllowPrivate bool `json:"serve_exit_allow_private"`
+	ServeExitAllowOnion   bool `json:"serve_exit_allow_onion"`
+
+	ControlListen    string `json:"control_listen"`
+	ControlTokenFile string `json:"control_token_file"`
 
 	NodeKeyFile        string   `json:"node_key_file"`
 	PeerKeyFile        string   `json:"peer_key_file"`
@@ -61,7 +86,36 @@ type Settings struct {
 	StatsURLs            []string `json:"stats_urls"`
 	StatsIntervalSeconds int      `json:"stats_interval_seconds"`
 	StatsProxy           string   `json:"stats_proxy"`
+
+	// Anti-DoS limits. Zero means "use the default".
+	MaxConnections              int `json:"max_connections"`
+	MaxConnectionsPerIP         int `json:"max_connections_per_ip"`
+	MaxStreamsPerSession        int `json:"max_streams_per_session"`
+	MaxStreamsGlobal            int `json:"max_streams_global"`
+	MaxServicesPerAgent         int `json:"max_services_per_agent"`
+	MaxAgentSessions            int `json:"max_agent_sessions"`
+	RequestHeaderTimeoutSeconds int `json:"request_header_timeout_seconds"`
+	HandshakeTimeoutSeconds     int `json:"handshake_timeout_seconds"`
+	VirtualPortTimeoutSeconds   int `json:"virtual_port_timeout_seconds"`
+	E2EHandshakeTimeoutSeconds  int `json:"e2e_handshake_timeout_seconds"`
+	StreamIdleTimeoutSeconds    int `json:"stream_idle_timeout_seconds"`
+	PeerCallbackConcurrency     int `json:"peer_callback_concurrency"`
 }
+
+const (
+	defaultMaxConnections              = 8192
+	defaultMaxConnectionsPerIP         = 1024
+	defaultMaxStreamsPerSession        = 128
+	defaultMaxStreamsGlobal            = 16384
+	defaultMaxServicesPerAgent         = 256
+	defaultMaxAgentSessions            = 1024
+	defaultRequestHeaderTimeoutSeconds = 10
+	defaultHandshakeTimeoutSeconds     = 15
+	defaultVirtualPortTimeoutSeconds   = 10
+	defaultE2EHandshakeTimeoutSeconds  = 15
+	defaultStreamIdleTimeoutSeconds    = 900
+	defaultPeerCallbackConcurrency     = 16
+)
 
 var defaultStatsURLs = []string{
 	"https://surfaceproject.org/trafic",
@@ -99,9 +153,30 @@ func defaultSettings() *Settings {
 		PeerMax:                 64,
 		PeerCacheFile:           "keys/peers.json",
 
+		ExitPolicy:                "direct",
+		ClientExitStrategy:        "round_robin",
+		ClientExitMaxStreams:      32,
+		ClientExitCooldownSeconds: 30,
+		ServeExitMaxStreams:       16,
+		ControlListen:             "127.0.0.1:9293",
+		ControlTokenFile:          "keys/control.token",
+
 		StatsEnabled:         true,
 		StatsURLs:            append([]string(nil), defaultStatsURLs...),
 		StatsIntervalSeconds: 60,
+
+		MaxConnections:              defaultMaxConnections,
+		MaxConnectionsPerIP:         defaultMaxConnectionsPerIP,
+		MaxStreamsPerSession:        defaultMaxStreamsPerSession,
+		MaxStreamsGlobal:            defaultMaxStreamsGlobal,
+		MaxServicesPerAgent:         defaultMaxServicesPerAgent,
+		MaxAgentSessions:            defaultMaxAgentSessions,
+		RequestHeaderTimeoutSeconds: defaultRequestHeaderTimeoutSeconds,
+		HandshakeTimeoutSeconds:     defaultHandshakeTimeoutSeconds,
+		VirtualPortTimeoutSeconds:   defaultVirtualPortTimeoutSeconds,
+		E2EHandshakeTimeoutSeconds:  defaultE2EHandshakeTimeoutSeconds,
+		StreamIdleTimeoutSeconds:    defaultStreamIdleTimeoutSeconds,
+		PeerCallbackConcurrency:     defaultPeerCallbackConcurrency,
 	}
 }
 
@@ -170,6 +245,63 @@ func (s *Settings) applyDefaults() {
 	if s.PeerCacheFile == "" {
 		s.PeerCacheFile = d.PeerCacheFile
 	}
+	if s.ExitPolicy == "" {
+		s.ExitPolicy = d.ExitPolicy
+	}
+	if s.ClientExitStrategy == "" {
+		s.ClientExitStrategy = d.ClientExitStrategy
+	}
+	if s.ClientExitMaxStreams <= 0 {
+		s.ClientExitMaxStreams = d.ClientExitMaxStreams
+	}
+	if s.ClientExitCooldownSeconds <= 0 {
+		s.ClientExitCooldownSeconds = d.ClientExitCooldownSeconds
+	}
+	if s.ServeExitMaxStreams <= 0 {
+		s.ServeExitMaxStreams = d.ServeExitMaxStreams
+	}
+	if s.ControlListen == "" {
+		s.ControlListen = d.ControlListen
+	}
+	if s.ControlTokenFile == "" {
+		s.ControlTokenFile = d.ControlTokenFile
+	}
+	if s.MaxConnections <= 0 {
+		s.MaxConnections = d.MaxConnections
+	}
+	if s.MaxConnectionsPerIP <= 0 {
+		s.MaxConnectionsPerIP = d.MaxConnectionsPerIP
+	}
+	if s.MaxStreamsPerSession <= 0 {
+		s.MaxStreamsPerSession = d.MaxStreamsPerSession
+	}
+	if s.MaxStreamsGlobal <= 0 {
+		s.MaxStreamsGlobal = d.MaxStreamsGlobal
+	}
+	if s.MaxServicesPerAgent <= 0 {
+		s.MaxServicesPerAgent = d.MaxServicesPerAgent
+	}
+	if s.MaxAgentSessions <= 0 {
+		s.MaxAgentSessions = d.MaxAgentSessions
+	}
+	if s.RequestHeaderTimeoutSeconds <= 0 {
+		s.RequestHeaderTimeoutSeconds = d.RequestHeaderTimeoutSeconds
+	}
+	if s.HandshakeTimeoutSeconds <= 0 {
+		s.HandshakeTimeoutSeconds = d.HandshakeTimeoutSeconds
+	}
+	if s.VirtualPortTimeoutSeconds <= 0 {
+		s.VirtualPortTimeoutSeconds = d.VirtualPortTimeoutSeconds
+	}
+	if s.E2EHandshakeTimeoutSeconds <= 0 {
+		s.E2EHandshakeTimeoutSeconds = d.E2EHandshakeTimeoutSeconds
+	}
+	if s.StreamIdleTimeoutSeconds <= 0 {
+		s.StreamIdleTimeoutSeconds = d.StreamIdleTimeoutSeconds
+	}
+	if s.PeerCallbackConcurrency <= 0 {
+		s.PeerCallbackConcurrency = d.PeerCallbackConcurrency
+	}
 	if s.StatsURLs == nil {
 		s.StatsURLs = append([]string(nil), d.StatsURLs...)
 	}
@@ -190,6 +322,7 @@ func LoadSettings(path string) (*Settings, error) {
 	if err := json.Unmarshal(raw, s); err != nil {
 		return nil, err
 	}
+	s.ConfigPath = path
 	s.applyDefaults()
 	if err := s.validate(); err != nil {
 		return nil, err
@@ -242,6 +375,37 @@ func (s *Settings) effectiveNodeAuth() string {
 	return "pinned"
 }
 
+// effectiveExitPolicy returns the clearnet exit policy for a node.
+func (s *Settings) effectiveExitPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(s.ExitPolicy)) {
+	case "prefer_clients", "prefer-clients", "clients":
+		return "prefer_clients"
+	case "only_clients", "only-clients", "clients_only":
+		return "only_clients"
+	default:
+		return "direct"
+	}
+}
+
+// effectiveClientExitStrategy returns the selection strategy for exit peers.
+func (s *Settings) effectiveClientExitStrategy() string {
+	switch strings.ToLower(strings.TrimSpace(s.ClientExitStrategy)) {
+	case "random":
+		return "random"
+	default:
+		return "round_robin"
+	}
+}
+
+// effectiveClientExitExcludeRequester defaults to true so a client is never
+// used as its own exit.
+func (s *Settings) effectiveClientExitExcludeRequester() bool {
+	if s.ClientExitExcludeRequester == nil {
+		return true
+	}
+	return *s.ClientExitExcludeRequester
+}
+
 // validate checks for configuration errors.
 func (s *Settings) validate() error {
 	strategy := strings.ToLower(strings.TrimSpace(s.NodeStrategy))
@@ -256,6 +420,37 @@ func (s *Settings) validate() error {
 		// ok
 	default:
 		return fmt.Errorf("unknown node_auth %q (use pinned or none)", s.NodeAuth)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.ExitPolicy)) {
+	case "", "direct", "prefer_clients", "prefer-clients", "clients", "only_clients", "only-clients", "clients_only":
+		// ok
+	default:
+		return fmt.Errorf("unknown exit_policy %q (use direct, prefer_clients or only_clients)", s.ExitPolicy)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.ClientExitStrategy)) {
+	case "", "round_robin", "random":
+		// ok
+	default:
+		return fmt.Errorf("unknown client_exit_strategy %q (use round_robin or random)", s.ClientExitStrategy)
+	}
+	if s.ClientExitMaxStreams != 0 && (s.ClientExitMaxStreams < 1 || s.ClientExitMaxStreams > 256) {
+		return fmt.Errorf("client_exit_max_streams must be between 1 and 256")
+	}
+	if s.ServeExitMaxStreams != 0 && (s.ServeExitMaxStreams < 1 || s.ServeExitMaxStreams > 256) {
+		return fmt.Errorf("serve_exit_max_streams must be between 1 and 256")
+	}
+	if s.ClientExitCooldownSeconds != 0 && s.ClientExitCooldownSeconds < 1 {
+		return fmt.Errorf("client_exit_cooldown_seconds must be at least 1")
+	}
+	for _, key := range s.ClientExitAllowedKeys {
+		if _, err := ParsePublicKey(key); err != nil {
+			return fmt.Errorf("client_exit_allowed_keys: %w", err)
+		}
+	}
+	for _, key := range s.ClientExitDeniedKeys {
+		if _, err := ParsePublicKey(key); err != nil {
+			return fmt.Errorf("client_exit_denied_keys: %w", err)
+		}
 	}
 	if _, err := parseOnionProxy(s.OnionProxy); err != nil {
 		return err
@@ -282,6 +477,38 @@ func (s *Settings) validate() error {
 		if s.PeerMax < 1 || s.PeerMax > 1024 {
 			return fmt.Errorf("peer_max must be between 1 and 1024")
 		}
+	}
+	if s.MaxConnections < 0 || s.MaxConnections > 65535 {
+		return fmt.Errorf("max_connections must be between 0 and 65535")
+	}
+	if s.MaxConnectionsPerIP < 0 || s.MaxConnectionsPerIP > 65535 {
+		return fmt.Errorf("max_connections_per_ip must be between 0 and 65535")
+	}
+	if s.MaxStreamsPerSession < 0 || s.MaxStreamsPerSession > 4096 {
+		return fmt.Errorf("max_streams_per_session must be between 0 and 4096")
+	}
+	if s.MaxStreamsGlobal < 0 || s.MaxStreamsGlobal > 65535 {
+		return fmt.Errorf("max_streams_global must be between 0 and 65535")
+	}
+	if s.MaxServicesPerAgent < 0 || s.MaxServicesPerAgent > 4096 {
+		return fmt.Errorf("max_services_per_agent must be between 0 and 4096")
+	}
+	if s.MaxAgentSessions < 0 || s.MaxAgentSessions > 65535 {
+		return fmt.Errorf("max_agent_sessions must be between 0 and 65535")
+	}
+	for name, value := range map[string]int{
+		"request_header_timeout_seconds": s.RequestHeaderTimeoutSeconds,
+		"handshake_timeout_seconds":      s.HandshakeTimeoutSeconds,
+		"virtual_port_timeout_seconds":   s.VirtualPortTimeoutSeconds,
+		"e2e_handshake_timeout_seconds":  s.E2EHandshakeTimeoutSeconds,
+		"stream_idle_timeout_seconds":    s.StreamIdleTimeoutSeconds,
+	} {
+		if value < 0 || value > 24*3600 {
+			return fmt.Errorf("%s must be between 0 and 86400", name)
+		}
+	}
+	if s.PeerCallbackConcurrency < 0 || s.PeerCallbackConcurrency > 256 {
+		return fmt.Errorf("peer_callback_concurrency must be between 0 and 256")
 	}
 	return nil
 }

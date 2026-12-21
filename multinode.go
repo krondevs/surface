@@ -79,7 +79,7 @@ type MultiNodeDialer struct {
 	wg       sync.WaitGroup
 	maxNodes int
 	strategy string
-	rr       uint64 // atomic counter for round-robin
+	rr       atomic.Uint64 // atomic counter for round-robin
 
 	exitMu     sync.RWMutex
 	exitServer *ExitServer
@@ -490,7 +490,7 @@ func (m *MultiNodeDialer) candidates() []*nodePool {
 		})
 	default: // round_robin
 		if len(healthy) > 1 {
-			start := int(atomic.AddUint64(&m.rr, 1)-1) % len(healthy)
+			start := int((m.rr.Add(1) - 1) % uint64(len(healthy)))
 			healthy = append(healthy[start:], healthy[:start]...)
 		}
 	}

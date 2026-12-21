@@ -385,7 +385,13 @@ HTTP (`httpproxy.go`):
 - `CONNECT host:port` (default port 443) → `200 Connection Established`,
 - absolute-URI requests (`GET http://host/path`) → forwarded, default port 80,
 - `Proxy-Connection` and `Proxy-Authorization` headers are stripped,
-- failures return `502 Bad Gateway`.
+- failures return `502 Bad Gateway`;
+- for plain HTTP requests whose effective target port is 80, failures before any
+  upstream response (DNS resolution, unreachable origin, or origin closing the
+  connection without replying) return a self-contained bilingual HTML page
+  explaining that Internet/SURFACE are working and the origin is unavailable;
+  other ports, `CONNECT` and SOCKS5 keep the previous empty `502` / failure
+  behavior.
 
 The local proxy has no authentication. Keep it on loopback. DNS for `.surface`
 must be resolved by the proxy, so browsers need "proxy DNS when using SOCKS v5".

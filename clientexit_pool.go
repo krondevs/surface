@@ -147,7 +147,7 @@ func (p *ClientExitPool) candidates(requester *Session) []*Session {
 	case "random":
 		rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	default:
-		start := int(p.rr.Add(1)-1) % len(out)
+		start := int((p.rr.Add(1) - 1) % uint64(len(out)))
 		out = append(out[start:], out[:start]...)
 	}
 	return out

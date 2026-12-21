@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 func (p *ProxyServer) handleHTTP(client net.Conn, reader *bufio.Reader) {
@@ -33,9 +34,21 @@ func (p *ProxyServer) handleHTTP(client net.Conn, reader *bufio.Reader) {
 	if host == "" {
 		host = request.Host
 	}
+	targetURL := request.URL.String()
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		targetURL = "http://" + host + request.URL.RequestURI()
+	}
 	targetHost, port := splitHostPort(host, 80)
+	unavailable := func() {
+		writeUnavailablePage(client, request.Method, targetHost, targetURL,
+			"502 · Origin unreachable / Origen inaccesible")
+	}
 	upstream, err := p.dialer.DialTarget(targetHost, port)
 	if err != nil {
+		if port == 80 {
+			unavailable()
+			return
+		}
 		writeHTTPStatus(client, http.StatusBadGateway, "Bad Gateway")
 		return
 	}
@@ -49,6 +62,22 @@ func (p *ProxyServer) handleHTTP(client net.Conn, reader *bufio.Reader) {
 	class := trafficClassForHost(targetHost)
 	bodyWriter := &countingWriter{w: upstream, meter: p.meter, class: class}
 	if err := request.Write(bodyWriter); err != nil {
+		if port == 80 {
+			unavailable()
+		}
+		return
+	}
+	if port == 80 {
+		// The origin may accept the TCP/tunnel connection and close it without
+		// sending a response (for example, a .surface service whose local target
+		// is down). In that case return the same HTML page as a dial failure.
+		responseReader := bufio.NewReader(upstream)
+		if _, err := responseReader.Peek(1); err != nil {
+			unavailable()
+			return
+		}
+		n, _ := io.Copy(client, responseReader)
+		p.meter.Add(class, false, n)
 		return
 	}
 	n, _ := io.Copy(client, upstream)

@@ -18,7 +18,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
+
+func TestMultiNodeDialerRoundRobinAligned(t *testing.T) {
+	var d MultiNodeDialer
+	if off := unsafe.Offsetof(d.rr); off%8 != 0 {
+		t.Fatalf("MultiNodeDialer.rr offset %d is not 8-byte aligned", off)
+	}
+	if a := unsafe.Alignof(d.rr); a < 8 {
+		t.Fatalf("MultiNodeDialer.rr alignment %d < 8", a)
+	}
+	// Exercise the counter: on 386 a misaligned 64-bit atomic panics.
+	for i := 0; i < 100; i++ {
+		d.rr.Add(1)
+	}
+}
 
 func TestDeriveName(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(nil)

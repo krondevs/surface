@@ -89,8 +89,9 @@ flowchart LR
   without a download and without `tls_skip_verify`.
 - **Client/agent authorization**: close the network to only the keys you approve.
 - **SQLite registry with WAL** (pure-Go driver), automatic migrations on startup.
-- **Clearnet exit + onion routing**: clearnet goes direct or through an optional SOCKS5/HTTP proxy;
-  `.onion` always uses a dedicated Tor SOCKS5 (`onion_proxy`) and never falls back to direct.
+- **Clearnet exit + onion/I2P routing**: clearnet goes direct or through an optional SOCKS5/HTTP proxy;
+  `.onion` always uses a dedicated Tor SOCKS5 (`onion_proxy`) and `.i2p` always uses the dedicated
+  I2P HTTP/SOCKS proxy (`i2p_proxy`). Neither falls back to direct.
 - **Peer discovery**: nodes announce to seeds, verify each other by callback and gossip the peer list;
   clients and agents learn new nodes automatically without distributing certificates.
 - **Tor-like default**: run with no subcommand to get client + agent simultaneously.
@@ -129,7 +130,8 @@ el proxy a mano.
   del proxy, modo escritorio, menú contextual, permisos, subida de archivos y vídeo
   a pantalla completa.
 - Los nombres `.surface` muestran un candado propio. El transporte es el canal Noise
-  E2E; el esquema puede ser HTTP.
+  E2E; el esquema puede ser HTTP. Las conexiones `.onion` y `.i2p` muestran candados
+  diferenciados: violeta para Tor y cian para I2P.
 - Ajustes permite gestionar nodos, ver la clave pública, activar la VPN global,
   mantener el proxy al cerrar, bloquear WebRTC, borrar datos y compartir el registro.
 
@@ -196,7 +198,9 @@ Open `9253/tcp` in the firewall. The node writes `certs/node.crt` and `certs/nod
 `ip:port`.
 
 For `.onion` access, install Tor on the node and keep the default
-`"onion_proxy": "socks5://127.0.0.1:9050"` (see [Internet exit](#internet-exit-clearnet-and-onion-routing)).
+`"onion_proxy": "socks5://127.0.0.1:9050"`. For `.i2p` access, run an I2P router with its HTTP proxy
+on `127.0.0.1:4444` (default) or its SOCKS proxy on `127.0.0.1:4447` and set `i2p_proxy` accordingly
+(see [Internet exit](#internet-exit-clearnet-onion-and-i2p-routing)).
 
 ### 2. Client + agent on your computer
 
@@ -241,6 +245,7 @@ maintained as a separate MIT project in
 - routes `.surface` names and clearnet through the local client, with HTTP/3, DNS prefetch and
   non-proxied WebRTC UDP disabled,
 - shows a dedicated `.surface` lock for pages protected by the Noise E2E channel,
+  a purple `.onion` lock for Tor and a cyan `.i2p` lock for I2P,
 - ships as a single portable Windows `.exe` and keeps the proxy running after the browser closes.
 
 It expects a client payload built from this repository:
@@ -366,8 +371,9 @@ default — the CLI subcommand always wins. If `settings.json` is absent, the bi
 | `peer_max` | `64` | Maximum known peer nodes |
 | `dns_servers` | `1.1.1.1:53`, `8.8.8.8:53` | Upstream resolvers for internet traffic |
 | `exit_proxy` | `""` | Optional upstream proxy for **clearnet only**; empty = direct |
-| `exit_proxy_fallback_direct` | `false` | If the clearnet exit proxy is down, fall back to direct (never applies to `.onion`) |
+| `exit_proxy_fallback_direct` | `false` | If the clearnet exit proxy is down, fall back to direct (never applies to `.onion` or `.i2p`) |
 | `onion_proxy` | `socks5://127.0.0.1:9050` | Tor SOCKS5 used **only** for `.onion`; `off`/`none` disables onion routing |
+| `i2p_proxy` | `http://127.0.0.1:4444` | I2P HTTP or SOCKS5 proxy used **only** for `.i2p`; `off`/`none` disables I2P routing |
 | `heartbeat_timeout_seconds` | `45` | Session timeout |
 | `allowed_agents` | `[]` | Static agent allowlist (`[]` = open registration) |
 | `stats_enabled` | `true` | Publish relay statistics to the official site |
@@ -416,19 +422,21 @@ Statistics are self-reported. The ed25519 signature proves which node sent the
 sample, not that the traffic is real. See [`page/README.md`](page/README.md) for
 the server, storage, API and deployment details.
 
-The self-indexed search engine for `.surface` and `.onion` services lives in
+The self-indexed search engine for `.surface`, `.onion` and `.i2p` services lives in
 [`search/`](search/README.md). It is a separate Go service with its own embedded
 UI and a single external `settings.json`.
 
-### Internet exit: clearnet and onion routing
+### Internet exit: clearnet, onion and I2P routing
 
-By default the node connects directly to clearnet sites and uses Tor **only** for `.onion`:
+By default the node connects directly to clearnet sites and uses Tor/I2P **only** for `.onion` and
+`.i2p`:
 
 ```json
 {
   "exit_proxy": "",
   "exit_proxy_fallback_direct": false,
-  "onion_proxy": "socks5://127.0.0.1:9050"
+  "onion_proxy": "socks5://127.0.0.1:9050",
+  "i2p_proxy": "http://127.0.0.1:4444"
 }
 ```
 
@@ -438,20 +446,24 @@ Routing rules:
 - `.onion` → `onion_proxy` (SOCKS5 Tor). The hostname is sent to Tor (remote DNS); the node never
   resolves it locally and **never falls back to a direct connection**. If Tor is down, the request
   fails with a clear error.
+- `.i2p` → `i2p_proxy` (I2P HTTP proxy on 4444 or SOCKS5 proxy on 4447). The hostname is sent to
+  I2P; the node never resolves it locally and **never falls back to a direct connection**.
 - Every other host → `exit_proxy` if configured, otherwise a direct connection. It never uses
-  `onion_proxy`.
+  `onion_proxy` or `i2p_proxy`.
 
 `onion_proxy` accepts `socks5://[user:pass@]host:port` or `socks5h://...`; a bare `host:port` is
-treated as SOCKS5. Use `off` or `none` to disable onion routing.
+treated as SOCKS5. `i2p_proxy` accepts `http://[user:pass@]host:port` (HTTP proxy with CONNECT) and
+`socks5://[user:pass@]host:port`/`socks5h://...`; a bare `host:port` is treated as HTTP. Use `off` or
+`none` to disable onion or I2P routing respectively.
 
 `exit_proxy` accepts `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port` and applies to
 clearnet only. If you set `exit_proxy` to Tor, then all clearnet traffic also goes through Tor; leave
 it empty (default) to use Tor only for `.onion`. `exit_proxy_fallback_direct: true` keeps clearnet
-connectivity if that proxy is down, but it never applies to `.onion`.
+connectivity if that proxy is down, but it never applies to `.onion` or `.i2p`.
 
-Notes: Tor usually **increases** latency (the benefit is anonymity, not speed); many sites block Tor
-exits with captchas; the transport is TCP-only. For extra hardening, firewall the VPS so its only
-outbound traffic is to the tunnel and to Tor.
+Notes: Tor and I2P usually **increase** latency (the benefit is anonymity, not speed); many sites
+block Tor exits with captchas; the transport is TCP-only. For extra hardening, firewall the VPS so
+its only outbound traffic is to the tunnel and to the configured Tor/I2P proxies.
 
 ### Client and agent exits: sharing residential IPs
 
@@ -475,8 +487,8 @@ behind NAT and needs no inbound port.
 - `exit_policy`: `direct` (unchanged), `prefer_clients` (use peers when available, otherwise the
   VPS) or `only_clients` (fail if no peer is available).
 - Only authenticated clients/agents that opt in with `serve_exit: true` are eligible.
-- `.surface` never uses this path (it is end-to-end encrypted to the agent); `.onion` always uses
-  the node's Tor proxy and is never sent to a peer.
+- `.surface` never uses this path (it is end-to-end encrypted to the agent); `.onion` and `.i2p`
+  always use the node's Tor/I2P proxy and are never sent to a peer.
 - Private, loopback, link-local, CGNAT and local names are blocked by default. The peer validates
   every resolved IP, not just the hostname, to prevent LAN scanning and DNS rebinding.
 - A peer can be allowlisted or denied with `client_exit_allowed_keys` / `client_exit_denied_keys`.
@@ -497,7 +509,7 @@ On the contributing side:
 > **Privacy and legal warning**: an exit peer sees the destination domain, traffic volume and
 > timing. HTTPS protects the content from the peer, but plain HTTP is readable and modifiable. The
 > peer's IP is visible to the destination and the peer may be legally responsible for the relayed
-> traffic. `.surface` remains end-to-end encrypted; `.onion` never uses this path.
+> traffic. `.surface` remains end-to-end encrypted; `.onion` and `.i2p` never use this path.
 
 **Browser default**: the Windows and Linux SURFACE browsers set `serve_exit: true` for new and
 existing data directories. The home page shows a contribution panel with a live chart and a switch
@@ -506,7 +518,7 @@ control API on `127.0.0.1:9293` with a token in `keys/control.token`; the browse
 `surface://home/api/*` so the page never sees the token.
 
 The browser also upgrades clearnet `http://` URLs to HTTPS by default. It **never** rewrites
-`.surface`, `.onion`, localhost, loopback, private addresses or `.surface` aliases, because those
+`.surface`, `.onion`, `.i2p`, localhost, loopback, private addresses or `.surface` aliases, because those
 services speak HTTP over the tunnel. Set `SURFACE_HTTPS_ONLY=0` to disable the upgrade.
 
 Clients, agents and combined instances report aggregate traffic and exit contribution to
@@ -675,7 +687,10 @@ network.
   volume).
 - Clearnet HTTPS: the node cannot read the content (TLS to the destination), only metadata.
 - Clearnet HTTP: **the node can read and modify everything**. Use HTTPS, or route clearnet outside
-  the node (direct or via Tor), if that matters.
+  the node (direct, via Tor or via I2P), if that matters.
+- `.onion` and `.i2p` HTTP: Tor/I2P encrypt the route between routers, but the node's local proxy
+  is the endpoint and can read or modify plain HTTP payloads. Use HTTPS inside Tor/I2P when the
+  origin supports it.
 - This is still single-hop: it provides data confidentiality against the relay, not anonymity.
 
 **Compatibility**
@@ -783,7 +798,7 @@ health.go assets.go  health endpoint and embedded assets
 surface_test.go e2e_test.go  unit, end-to-end and crypto tests
 docs/                threat model, cryptography and wire protocol
 page/                official site, /nodes dashboard and stats collector
-search/              self-indexed .surface/.onion search engine (single binary)
+search/              self-indexed .surface/.onion/.i2p search engine (single binary)
 SECURITY.md          vulnerability reporting, scope and hardening checklist
 scripts/             build.sh, build-android.sh
 ```

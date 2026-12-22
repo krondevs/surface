@@ -32,6 +32,7 @@ type Settings struct {
 	ExitProxy               string   `json:"exit_proxy"`
 	ExitProxyFallbackDirect bool     `json:"exit_proxy_fallback_direct"`
 	OnionProxy              string   `json:"onion_proxy"`
+	I2PProxy                string   `json:"i2p_proxy"`
 	TLSCertFile             string   `json:"tls_cert_file"`
 	TLSKeyFile              string   `json:"tls_key_file"`
 	DNServers               []string `json:"dns_servers"`
@@ -139,6 +140,7 @@ func defaultSettings() *Settings {
 		TLSKeyFile:              "certs/node.key",
 		DNServers:               []string{"1.1.1.1:53", "8.8.8.8:53"},
 		OnionProxy:              "socks5://127.0.0.1:9050",
+		I2PProxy:                "http://127.0.0.1:4444",
 		HeartbeatTimeoutSeconds: 45,
 		IdentityDir:             "identity",
 		HeartbeatSecond:         15,
@@ -208,6 +210,9 @@ func (s *Settings) applyDefaults() {
 	}
 	if s.OnionProxy == "" {
 		s.OnionProxy = d.OnionProxy
+	}
+	if s.I2PProxy == "" {
+		s.I2PProxy = d.I2PProxy
 	}
 	if s.HeartbeatTimeoutSeconds <= 0 {
 		s.HeartbeatTimeoutSeconds = d.HeartbeatTimeoutSeconds
@@ -453,6 +458,9 @@ func (s *Settings) validate() error {
 		}
 	}
 	if _, err := parseOnionProxy(s.OnionProxy); err != nil {
+		return err
+	}
+	if _, err := parseI2PProxy(s.I2PProxy); err != nil {
 		return err
 	}
 	if s.PeerDiscovery {

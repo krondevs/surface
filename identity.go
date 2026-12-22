@@ -83,6 +83,12 @@ func IsOnionName(host string) bool {
 	return strings.HasSuffix(NormalizeHost(host), ".onion")
 }
 
+// IsI2PName reports whether host is an I2P destination name. The host is
+// normalized first, so uppercase names and a trailing dot are accepted.
+func IsI2PName(host string) bool {
+	return strings.HasSuffix(NormalizeHost(host), ".i2p")
+}
+
 func NormalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }

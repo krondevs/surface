@@ -120,7 +120,9 @@ Trust boundaries:
   node resolves names with `dns_servers`; with a SOCKS5/HTTP `exit_proxy` the
   hostname is sent to the proxy instead.
 - Tor is installed and trusted if `.onion` destinations are used. `.onion`
-  never falls back to a direct connection (`exit.go:91`).
+  never falls back to a direct connection. I2P is installed and trusted if
+  `.i2p` destinations are used; `.i2p` never falls back to a direct connection
+  either.
 
 ## 6. Path-by-path analysis
 
@@ -143,12 +145,13 @@ to another name or port, substitute the agent key, or downgrade to plaintext.
 
 ### 6.2 Clearnet request
 
-The node dials the destination directly, through `exit_proxy`, or through Tor
-for `.onion`. Consequences:
+The node dials the destination directly, through `exit_proxy`, through Tor for
+`.onion` or through I2P for `.i2p`. Consequences:
 
 - HTTPS content is protected by TLS to the destination; the node sees the
   destination host.
-- Plain HTTP is readable and modifiable by the node.
+- Plain HTTP is readable and modifiable by the node, including plain HTTP inside
+  `.onion` and `.i2p` (the node is the local Tor/I2P client endpoint).
 - With `node_auth: "none"`, an active attacker who impersonates the node also
   becomes the clearnet exit. This is the main reason to use `pinned` mode for
   networks where clearnet integrity matters.
@@ -179,12 +182,15 @@ the clearnet exit. Consequences:
   round-robin/random selection and per-peer stream limits, but there is no
   reputation, diversity guarantee, or trustless exit.
 
-### 6.3 `.onion` request
+### 6.3 `.onion` and `.i2p` requests
 
-Only `socks5://` is accepted as `onion_proxy`. The hostname is sent to Tor, so
-the node does not resolve it, and there is no direct fallback. A failure is
-reported as `respExitUnavailable`. Onion routing is off unless Tor is
-configured. Tor adds latency and does not make the `.surface` side anonymous.
+Only `socks5://` is accepted as `onion_proxy`. For `.i2p`, `i2p_proxy` accepts
+an HTTP CONNECT proxy (default `http://127.0.0.1:4444`) or SOCKS5
+(`socks5://127.0.0.1:4447`). In both cases the hostname is sent to the
+Tor/I2P proxy, so the node does not resolve it, and there is no direct
+fallback. A failure is reported as `respExitUnavailable`. Onion and I2P
+routing are off unless configured. Tor/I2P add latency and do not make the
+`.surface` side anonymous; the node's local proxy still sees plain HTTP.
 
 ### 6.4 Peer discovery
 
@@ -232,7 +238,7 @@ vulnerabilities under this threat model, but they are real limits:
    the operator's job.
 9. **Clearnet exit trust is binary.** A node either sees clearnet plaintext or
    it does not; there is no per-destination split beyond `.surface` / `.onion` /
-   everything else.
+   `.i2p` / everything else.
 10. **No post-quantum protection.** X25519 and ed25519 only.
 11. **Metadata in logs.** `surface.log` records names and peer addresses.
 12. **TCP only.** No UDP ASSOCIATE, QUIC or ICMP.

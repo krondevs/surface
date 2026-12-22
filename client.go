@@ -33,7 +33,7 @@ func runClientWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger
 	}
 
 	dialer := NewMultiNodeDialer(s, priv, logger)
-	exitDialer, err := NewInternetDialer(s.DNServers, "", s.OnionProxy, false, logger)
+	exitDialer, err := NewInternetDialer(s.DNServers, "", s.OnionProxy, s.I2PProxy, false, logger)
 	if err != nil {
 		return err
 	}

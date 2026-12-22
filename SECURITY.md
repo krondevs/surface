@@ -70,7 +70,7 @@ In scope:
 - identity, address derivation and certificate pinning (`identity.go`, `cert.go`),
 - authorization and registry state (`registry.go`, `main.go`),
 - local proxy implementations (`proxy.go`, `socks5.go`, `httpproxy.go`),
-- clearnet and onion exit selection (`exit.go`, `exitproxy.go`),
+- clearnet, onion and I2P exit selection (`exit.go`, `exitproxy.go`),
 - peer discovery and peer store (`discovery.go`, `peer.go`, `peerstore.go`,
   `peercache.go`),
 - configuration handling and defaults (`settings.go`, `default_settings.json`),
@@ -88,7 +88,7 @@ Out of scope for this repository:
 - missing hardening that is already documented as a known limitation below,
 - issues that require a compromised host, root access, or a malicious local
   user with access to the key directory,
-- Tor, the operating system, or the network path outside Surface.
+- Tor, I2P, the operating system, or the network path outside Surface.
 
 ## Known limitations (not vulnerabilities)
 
@@ -104,13 +104,16 @@ discussion if you have a concrete proposal.
 - **The node is untrusted for `.surface` data, not for availability.** A node
   can drop, delay or refuse connections.
 - **Clearnet plain HTTP is readable and modifiable by the node.** HTTPS protects
-  content; the node always sees the destination host.
+  content; the node always sees the destination host. The same applies to plain
+  HTTP inside `.onion` and `.i2p`: the node acts as the local Tor/I2P client and
+  sees the payload, and with `node_auth: "none"` an active attacker who
+  impersonates the node also sees it.
 - **Client/agent exit sharing moves that trust to the exit peer.** With
   `exit_policy: prefer_clients` or `only_clients`, the exit peer sees
   destinations and plain HTTP, can block or tamper with it, and its IP is
   exposed to the destination. It may also be legally responsible for relayed
   traffic. The browser enables this by default on Windows/Linux with a switch;
-  CLI and Android stay opt-in. `.surface` and `.onion` never use peer exits.
+  CLI and Android stay opt-in. `.surface`, `.onion` and `.i2p` never use peer exits.
   Exit peers must block private ranges after DNS resolution.
 - **`node_auth: "none"` does not authenticate the node.** An active attacker can
   impersonate or redirect a node. `.surface` content stays confidential and
@@ -147,7 +150,7 @@ For operators:
 - use `node_auth: "pinned"` for closed networks,
 - set `allowed_agents` / `allowed_nodes` and authorize client keys,
 - restrict outbound traffic with a firewall if the node is public
-  (`exit_proxy`, DNS and Tor only),
+  (`exit_proxy`, DNS, Tor and I2P proxy only),
 - back up `identity/` and `keys/` with mode `0600`, and never commit them,
 - run the daemon as an unprivileged user with a read-only filesystem except its
   data directory,

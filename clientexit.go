@@ -207,7 +207,7 @@ func isLocalExitHostname(host string) bool {
 		return true
 	}
 	for _, suffix := range []string{
-		".surface", ".onion", ".localhost", ".local", ".internal",
+		".surface", ".onion", ".i2p", ".localhost", ".local", ".internal",
 		".home.arpa", ".lan", ".localdomain",
 	} {
 		if strings.HasSuffix(host, suffix) {
@@ -236,6 +236,11 @@ func dialExitChecked(ctx context.Context, d *InternetDialer, host string, port i
 			return nil, errExitBlocked
 		}
 		return d.onionProxy.DialTarget(ctx, host, port)
+	}
+	if IsI2PName(host) {
+		// .i2p is always resolved by the node's I2P proxy, never by an exit
+		// peer's DNS resolver.
+		return nil, errExitBlocked
 	}
 	if IsSurfaceName(host) {
 		return nil, errExitBlocked

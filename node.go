@@ -94,7 +94,7 @@ func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
-	internet, err := NewInternetDialer(s.DNServers, s.ExitProxy, s.OnionProxy, s.ExitProxyFallbackDirect, logger)
+	internet, err := NewInternetDialer(s.DNServers, s.ExitProxy, s.OnionProxy, s.I2PProxy, s.ExitProxyFallbackDirect, logger)
 	if err != nil {
 		return err
 	}
@@ -129,11 +129,16 @@ func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
 	}()
 	clearnetExit := internet.ExitDescription()
 	onionExit := internet.OnionDescription()
-	logger.Printf("internet exit: %s; onion exit: %s", clearnetExit, onionExit)
+	i2pExit := internet.I2PDescription()
+	logger.Printf("internet exit: %s; onion exit: %s; i2p exit: %s", clearnetExit, onionExit, i2pExit)
 	if onionExit == "disabled" {
 		logger.Printf("onion destinations disabled: set onion_proxy to a Tor SOCKS5 (e.g. socks5://127.0.0.1:9050)")
-	} else if clearnetExit != "direct" && clearnetExit == onionExit {
-		logger.Printf("warning: exit_proxy and onion_proxy are the same; clearnet traffic also uses Tor")
+	}
+	if i2pExit == "disabled" {
+		logger.Printf("i2p destinations disabled: set i2p_proxy to an I2P HTTP proxy (e.g. http://127.0.0.1:4444) or SOCKS5 (e.g. socks5://127.0.0.1:4447)")
+	}
+	if clearnetExit != "direct" && (clearnetExit == onionExit || clearnetExit == i2pExit) {
+		logger.Printf("warning: exit_proxy and onion_proxy/i2p_proxy are the same; clearnet traffic also uses that network")
 	}
 	if err := ensureTLSCert(s.TLSCertFile, s.TLSKeyFile); err != nil {
 		return err
@@ -494,7 +499,7 @@ func (n *Node) handleRequestStream(session *Session, stream net.Conn) {
 
 	upstream, err := n.dialUpstream(session, host, port)
 	if err != nil {
-		if IsOnionName(host) {
+		if IsOnionName(host) || IsI2PName(host) {
 			writeResponseHeader(stream, respExitUnavailable, false, nil, 0)
 		} else {
 			writeResponseHeader(stream, respNotFound, false, nil, 0)
@@ -508,15 +513,15 @@ func (n *Node) handleRequestStream(session *Session, stream net.Conn) {
 	pipeMeteredIdle(stream, upstream, n.stats, TrafficExit, n.settings.streamIdleTimeout())
 }
 
-// dialUpstream applies the configured clearnet exit policy. .surface and
-// .onion never reach this path: .surface is resolved earlier and .onion must
-// always use the node's Tor proxy.
+// dialUpstream applies the configured clearnet exit policy. .surface,
+// .onion and .i2p never reach the client-exit pool: .surface is resolved
+// earlier and .onion/.i2p must always use the node's dedicated proxy.
 func (n *Node) dialUpstream(requester *Session, host string, port int) (net.Conn, error) {
 	host = NormalizeHost(host)
 	if IsSurfaceName(host) {
 		return n.DialSurfaceE2E(host, port)
 	}
-	if IsOnionName(host) {
+	if IsOnionName(host) || IsI2PName(host) {
 		return n.internet.DialTarget(host, port)
 	}
 	if !n.settings.ClientExitAllowPrivate && isLocalExitDestination(host) {

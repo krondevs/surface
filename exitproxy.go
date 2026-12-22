@@ -73,6 +73,34 @@ func parseOnionProxy(raw string) (proxyDialer, error) {
 	return d, nil
 }
 
+// parseI2PProxy parses the dedicated proxy used for .i2p destinations. I2P
+// routers expose both an HTTP proxy (default 127.0.0.1:4444) and a SOCKS5
+// proxy (usually 127.0.0.1:4447); both are accepted because the hostname must
+// be resolved by I2P, never by the node's own resolver. Empty, "off", "none"
+// and "disabled" disable I2P routing.
+func parseI2PProxy(raw string) (proxyDialer, error) {
+	raw = strings.TrimSpace(raw)
+	switch strings.ToLower(raw) {
+	case "", "off", "none", "disabled":
+		return nil, nil
+	}
+	if !strings.Contains(raw, "://") {
+		// The I2P HTTP proxy on port 4444 is the common default, unlike Tor
+		// where a bare address is assumed to be SOCKS5.
+		raw = "http://" + raw
+	}
+	d, err := parseExitProxy(raw)
+	if err != nil {
+		return nil, fmt.Errorf("i2p_proxy: %w", err)
+	}
+	switch d.(type) {
+	case *socks5Dialer, *httpConnectDialer:
+		return d, nil
+	default:
+		return nil, errors.New("i2p_proxy: only socks5:// or http:// is supported")
+	}
+}
+
 type socks5Dialer struct {
 	addr string
 	user string

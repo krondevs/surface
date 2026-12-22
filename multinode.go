@@ -418,9 +418,12 @@ func (m *MultiNodeDialer) DialTarget(host string, port int) (net.Conn, error) {
 		if status != respOK {
 			stream.Close()
 			if status == respExitUnavailable {
-				if IsOnionName(target) {
+				switch {
+				case IsOnionName(target):
 					lastErr = fmt.Errorf("node %s: onion routing unavailable (Tor not configured or unreachable)", node.addr)
-				} else {
+				case IsI2PName(target):
+					lastErr = fmt.Errorf("node %s: i2p routing unavailable (I2P proxy not configured or unreachable)", node.addr)
+				default:
 					lastErr = fmt.Errorf("node %s: exit unavailable", node.addr)
 				}
 			} else {

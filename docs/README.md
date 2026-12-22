@@ -10,9 +10,9 @@ documents go deeper.
 | [PROTOCOL.md](PROTOCOL.md) | implement or review the wire format, limits and versioning |
 | [../SECURITY.md](../SECURITY.md) | report a vulnerability or check the scope and known limitations |
 
-Status: all four documents are initial drafts, reviewed 2026-11-23. They track
-the code in this repository and are expected to change as the protocol evolves.
-Corrections are welcome as pull requests or issues.
+Status: all four documents are initial drafts, last reviewed 2026-12-22. They
+track the code in this repository and are expected to change as the protocol
+evolves. Corrections are welcome as pull requests or issues.
 
 Related material outside this directory:
 

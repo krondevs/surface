@@ -389,7 +389,7 @@ func TestNodeV1ClearnetCompatibility(t *testing.T) {
 	host, portStr, _ := net.SplitHostPort(targetAddr)
 	port, _ := strconv.Atoi(portStr)
 
-	dialer, err := NewInternetDialer(nil, "", "", false, logger)
+	dialer, err := NewInternetDialer(nil, "", "", "", false, logger)
 	if err != nil {
 		t.Fatal(err)
 	}

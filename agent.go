@@ -100,7 +100,7 @@ func runAgentWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger,
 	}
 	var agentExit *ExitServer
 	if s.ServeExit && s.Role == "agent" {
-		exitDialer, err := NewInternetDialer(s.DNServers, "", s.OnionProxy, false, logger)
+		exitDialer, err := NewInternetDialer(s.DNServers, "", s.OnionProxy, s.I2PProxy, false, logger)
 		if err != nil {
 			return err
 		}

@@ -90,7 +90,7 @@ func TestDialExitCheckedRejectsPrivate(t *testing.T) {
 	_, portStr, _ := net.SplitHostPort(listener.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
-	dialer, err := NewInternetDialer(nil, "", "", false, log.New(io.Discard, "", 0))
+	dialer, err := NewInternetDialer(nil, "", "", "", false, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}

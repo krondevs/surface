@@ -185,7 +185,7 @@ handshake fails and the stream is closed. Plaintext never reaches the service.
 | `1` | `respNotFound` | unknown service, offline session, or unreachable clearnet target |
 | `2` | `respE2EUnavailable` | the agent did not register E2E; `.surface` refused |
 | `3` | `respBadRequest` | invalid key or stream setup |
-| `4` | `respExitUnavailable` | `.onion` requested and Tor is unavailable, or exit failure |
+| `4` | `respExitUnavailable` | `.onion`/`.i2p` requested and Tor/I2P is unavailable, or exit failure |
 
 After `respOK`, the stream becomes a raw byte pipe (clearnet) or the Noise
 channel (`.surface`). The node does not send further metadata.
@@ -197,6 +197,7 @@ channel (`.surface`). The node does not send further metadata.
 | `*.surface`, v2 | registry lookup by `(name, port)`; require an online E2E session; open a yamux stream to the agent; write the 2-byte virtual port; reply `respOK` + agent key; relay |
 | `*.surface`, v1 | open the agent stream, write the virtual port, relay plaintext; the agent's Noise responder fails and closes |
 | `*.onion` | `onion_proxy` only (SOCKS5). No direct fallback. Failure → `respExitUnavailable` |
+| `*.i2p` | `i2p_proxy` only (HTTP CONNECT or SOCKS5). No direct fallback. Failure → `respExitUnavailable` |
 | private/local clearnet | node's own exit (or error with `only_clients`), unless `client_exit_allow_private` |
 | other clearnet, `exit_policy=direct` | `exit_proxy` if configured, else direct. Failure → `respNotFound` |
 | other clearnet, `prefer_clients` | try client/agent exit peers; fall back to the node's own exit |
@@ -265,7 +266,7 @@ and replies with one status byte:
 | `3` | stream limit reached |
 | `4` | exit sharing disabled by the peer |
 
-Clearnet exit sharing never uses `exit_proxy` in the peer, and `.onion` is
+Clearnet exit sharing never uses `exit_proxy` in the peer, and `.onion`/`.i2p` are
 blocked by default. `.surface` is resolved before this path and never enters it.
 
 To toggle contribution without reconnecting, the peer opens a control stream:
@@ -468,7 +469,7 @@ Current compatibility matrix:
 
 | Client | Node | Result |
 | --- | --- | --- |
-| v2 | v2 | full: `.surface` E2E, clearnet, onion |
+| v2 | v2 | full: `.surface` E2E, clearnet, onion, i2p |
 | v1 | v2 | clearnet only; `.surface` fails closed |
 | v2 | v1 | `.surface` unavailable (old node answers status 5 / no E2E flag); clearnet may work |
 

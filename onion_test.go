@@ -235,6 +235,9 @@ func TestGeneratedSettingsDefaults(t *testing.T) {
 	if s.OnionProxy != "socks5://127.0.0.1:9050" {
 		t.Fatalf("generated onion_proxy = %q", s.OnionProxy)
 	}
+	if s.I2PProxy != "http://127.0.0.1:4444" {
+		t.Fatalf("generated i2p_proxy = %q", s.I2PProxy)
+	}
 	if !s.PeerDiscovery {
 		t.Fatal("generated settings should enable peer_discovery")
 	}

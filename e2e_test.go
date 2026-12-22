@@ -393,7 +393,10 @@ func TestNodeV1ClearnetCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings := &Settings{}
+	settings := &Settings{
+		// Test fixture: the target httptest server binds to 127.0.0.1.
+		NodeExitAllowPrivate: true,
+	}
 	settings.applyDefaults()
 	sessions := NewSessionManager()
 	node := &Node{settings: settings, internet: dialer, logger: logger, sessions: sessions}

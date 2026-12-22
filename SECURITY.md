@@ -114,7 +114,11 @@ discussion if you have a concrete proposal.
   exposed to the destination. It may also be legally responsible for relayed
   traffic. The browser enables this by default on Windows/Linux with a switch;
   CLI and Android stay opt-in. `.surface`, `.onion` and `.i2p` never use peer exits.
-  Exit peers must block private ranges after DNS resolution.
+  Exit peers must block private ranges after DNS resolution. The node's own
+  clearnet exit also blocks loopback, private, link-local, CGNAT, ULA and
+  metadata destinations by default; `node_exit_allow_private: true` is a
+  dangerous explicit opt-in. Published `.surface` services keep working with
+  local agent targets such as `127.0.0.1:5000`.
 - **`node_auth: "none"` does not authenticate the node.** An active attacker can
   impersonate or redirect a node. `.surface` content stays confidential and
   bound to the agent key, but availability and clearnet exit selection are not

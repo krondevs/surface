@@ -158,8 +158,12 @@ The node dials the destination directly, through `exit_proxy`, through Tor for
 - When `exit_proxy` fails and `exit_proxy_fallback_direct` is true, the node
   falls back to a direct connection and the system resolver. This can leak the
   destination to local DNS; leave the fallback off in censored environments.
-- There is no per-request ACL: any authorized client can reach any host and
-  port the node can reach.
+- There is no per-request ACL for public destinations: any authorized client
+  can reach any public host and port the node can reach. The node's own clearnet
+  exit rejects loopback, private, link-local, CGNAT, ULA and metadata
+  destinations by default; set `node_exit_allow_private: true` only to opt in.
+  `.onion` and `.i2p` still use their configured proxies, and `.surface` agent
+  targets such as `127.0.0.1:5000` remain unaffected.
 
 #### Exit sharing (client/agent peers)
 

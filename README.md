@@ -372,6 +372,7 @@ default — the CLI subcommand always wins. If `settings.json` is absent, the bi
 | `dns_servers` | `1.1.1.1:53`, `8.8.8.8:53` | Upstream resolvers for internet traffic |
 | `exit_proxy` | `""` | Optional upstream proxy for **clearnet only**; empty = direct |
 | `exit_proxy_fallback_direct` | `false` | If the clearnet exit proxy is down, fall back to direct (never applies to `.onion` or `.i2p`) |
+| `node_exit_allow_private` | `false` | Allow the node's own clearnet exit to reach loopback/private/link-local/metadata destinations (dangerous; off by default) |
 | `onion_proxy` | `socks5://127.0.0.1:9050` | Tor SOCKS5 used **only** for `.onion`; `off`/`none` disables onion routing |
 | `i2p_proxy` | `http://127.0.0.1:4444` | I2P HTTP or SOCKS5 proxy used **only** for `.i2p`; `off`/`none` disables I2P routing |
 | `heartbeat_timeout_seconds` | `45` | Session timeout |
@@ -442,14 +443,17 @@ By default the node connects directly to clearnet sites and uses Tor/I2P **only*
 
 Routing rules:
 
-- `.surface` → agent over the tunnel (end-to-end encrypted); never uses an exit.
+- `.surface` → agent over the tunnel (end-to-end encrypted); never uses an exit. An agent may target
+  `127.0.0.1` or private addresses because that local target is configured by the publisher.
 - `.onion` → `onion_proxy` (SOCKS5 Tor). The hostname is sent to Tor (remote DNS); the node never
   resolves it locally and **never falls back to a direct connection**. If Tor is down, the request
   fails with a clear error.
 - `.i2p` → `i2p_proxy` (I2P HTTP proxy on 4444 or SOCKS5 proxy on 4447). The hostname is sent to
   I2P; the node never resolves it locally and **never falls back to a direct connection**.
 - Every other host → `exit_proxy` if configured, otherwise a direct connection. It never uses
-  `onion_proxy` or `i2p_proxy`.
+  `onion_proxy` or `i2p_proxy`. Loopback, private, link-local, CGNAT, ULA and metadata destinations
+  (including hostnames that resolve to them) are rejected by default. Set
+  `node_exit_allow_private: true` only if you intentionally expose your internal network to clients.
 
 `onion_proxy` accepts `socks5://[user:pass@]host:port` or `socks5h://...`; a bare `host:port` is
 treated as SOCKS5. `i2p_proxy` accepts `http://[user:pass@]host:port` (HTTP proxy with CONNECT) and
@@ -490,7 +494,9 @@ behind NAT and needs no inbound port.
 - `.surface` never uses this path (it is end-to-end encrypted to the agent); `.onion` and `.i2p`
   always use the node's Tor/I2P proxy and are never sent to a peer.
 - Private, loopback, link-local, CGNAT and local names are blocked by default. The peer validates
-  every resolved IP, not just the hostname, to prevent LAN scanning and DNS rebinding.
+  every resolved IP, not just the hostname, to prevent LAN scanning and DNS rebinding. The node's
+  own exit is governed separately by `node_exit_allow_private` (default `false`), so
+  `client_exit_allow_private` does not expose the VPS local network by itself.
 - A peer can be allowlisted or denied with `client_exit_allowed_keys` / `client_exit_denied_keys`.
 
 On the contributing side:

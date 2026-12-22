@@ -524,25 +524,35 @@ func (n *Node) dialUpstream(requester *Session, host string, port int) (net.Conn
 	if IsOnionName(host) || IsI2PName(host) {
 		return n.internet.DialTarget(host, port)
 	}
-	if !n.settings.ClientExitAllowPrivate && isLocalExitDestination(host) {
-		return n.internet.DialTarget(host, port)
-	}
+
+	// Never offer a local/private destination to an exit peer unless the
+	// operator explicitly opted in with client_exit_allow_private. The node's
+	// own exit always validates the destination separately below.
+	localTarget := isLocalExitDestination(host)
+	peerMayReachPrivate := n.settings.ClientExitAllowPrivate
+
 	switch n.settings.effectiveExitPolicy() {
 	case "prefer_clients":
-		if n.clientExits != nil {
+		if n.clientExits != nil && (!localTarget || peerMayReachPrivate) {
 			if conn, err := n.clientExits.Dial(context.Background(), requester, host, port); err == nil {
 				return conn, nil
 			}
 		}
-		return n.internet.DialTarget(host, port)
+		return n.dialNodeExit(host, port)
 	case "only_clients":
-		if n.clientExits != nil {
+		if n.clientExits != nil && (!localTarget || peerMayReachPrivate) {
 			return n.clientExits.Dial(context.Background(), requester, host, port)
 		}
 		return nil, errNoClientExit
 	default:
-		return n.internet.DialTarget(host, port)
+		return n.dialNodeExit(host, port)
 	}
+}
+
+func (n *Node) dialNodeExit(host string, port int) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return n.internet.DialClearnetChecked(ctx, host, port, n.settings.NodeExitAllowPrivate)
 }
 
 // isLocalExitDestination catches literal private addresses and obvious local

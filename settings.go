@@ -39,6 +39,9 @@ type Settings struct {
 	HeartbeatTimeoutSeconds int      `json:"heartbeat_timeout_seconds"`
 	AllowedAgents           []string `json:"allowed_agents"`
 
+	// Node's own clearnet exit policy.
+	NodeExitAllowPrivate bool `json:"node_exit_allow_private"`
+
 	// Client exit sharing.
 	ExitPolicy                 string   `json:"exit_policy"`
 	ClientExitStrategy         string   `json:"client_exit_strategy"`

@@ -254,11 +254,7 @@ func dialExitChecked(ctx context.Context, d *InternetDialer, host string, port i
 		}
 		return d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	}
-	resolver := d.resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	addrs, err := resolver.LookupIPAddr(ctx, host)
+	addrs, err := d.resolveIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}

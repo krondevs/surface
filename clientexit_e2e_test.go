@@ -114,6 +114,8 @@ func TestClientExitFallsBackToNode(t *testing.T) {
 		PeerDiscovery:           false,
 		StatsEnabled:            false,
 		ExitPolicy:              "prefer_clients",
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings.applyDefaults()
 

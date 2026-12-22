@@ -198,10 +198,15 @@ channel (`.surface`). The node does not send further metadata.
 | `*.surface`, v1 | open the agent stream, write the virtual port, relay plaintext; the agent's Noise responder fails and closes |
 | `*.onion` | `onion_proxy` only (SOCKS5). No direct fallback. Failure → `respExitUnavailable` |
 | `*.i2p` | `i2p_proxy` only (HTTP CONNECT or SOCKS5). No direct fallback. Failure → `respExitUnavailable` |
-| private/local clearnet | node's own exit (or error with `only_clients`), unless `client_exit_allow_private` |
+| private/local clearnet | blocked by default; requires explicit opt-in (`node_exit_allow_private` for the node's own exit, `client_exit_allow_private` for offering it to peers) |
 | other clearnet, `exit_policy=direct` | `exit_proxy` if configured, else direct. Failure → `respNotFound` |
 | other clearnet, `prefer_clients` | try client/agent exit peers; fall back to the node's own exit |
 | other clearnet, `only_clients` | client/agent exit peers only; failure → `respNotFound` |
+
+The clearnet exit validates every resolved IP before connecting. `.surface` routes to the
+agent and never uses this path, so an agent may still target `127.0.0.1` or a private
+address configured by the publisher. `.onion` and `.i2p` continue to use their configured
+proxies.
 
 These status codes are v2 only. A v1 stream has no response header: it is
 served if possible and simply closed on failure.

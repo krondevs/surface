@@ -189,6 +189,8 @@ func TestEndToEnd(t *testing.T) {
 		DNServers:               []string{"1.1.1.1:53"},
 		HeartbeatSecond:         5,
 		HeartbeatTimeoutSeconds: 15,
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings.applyDefaults()
 
@@ -529,6 +531,8 @@ func TestCombinedMode(t *testing.T) {
 		DNServers:               []string{"1.1.1.1:53"},
 		HeartbeatSecond:         5,
 		HeartbeatTimeoutSeconds: 15,
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings.applyDefaults()
 
@@ -799,6 +803,8 @@ func TestMultiNodeEndToEnd(t *testing.T) {
 		DNServers:               []string{"1.1.1.1:53"},
 		HeartbeatSecond:         5,
 		HeartbeatTimeoutSeconds: 15,
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings1.applyDefaults()
 	nodeSettings2 := &Settings{
@@ -811,6 +817,8 @@ func TestMultiNodeEndToEnd(t *testing.T) {
 		DNServers:               []string{"1.1.1.1:53"},
 		HeartbeatSecond:         5,
 		HeartbeatTimeoutSeconds: 15,
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings2.applyDefaults()
 
@@ -884,6 +892,8 @@ func TestMultiNodeFailover(t *testing.T) {
 		DNServers:               []string{"1.1.1.1:53"},
 		HeartbeatSecond:         5,
 		HeartbeatTimeoutSeconds: 15,
+		// Test fixture: httptest servers bind to 127.0.0.1.
+		NodeExitAllowPrivate: true,
 	}
 	nodeSettings.applyDefaults()
 

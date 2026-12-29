@@ -10,7 +10,13 @@ import (
 func startHealthServer(listen string, node *Node, logger *log.Logger) {
 	handler := http.NewServeMux()
 	handler.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		online, err := node.registry.CountOnlineServices()
+		var online int64
+		var err error
+		if node.directory != nil {
+			online = int64(node.directory.Count())
+		} else {
+			online, err = node.registry.CountOnlineServices()
+		}
 		verifiedPeers, peerErr := node.registry.CountPeers(true)
 		status := "success"
 		message := "ok"

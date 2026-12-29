@@ -107,6 +107,27 @@ func (s *Settings) peerCallbackConcurrency() int {
 	return positiveOrDefault(s.PeerCallbackConcurrency, defaultPeerCallbackConcurrency)
 }
 
+func (s *Settings) maxOnlineServices() int {
+	if s == nil {
+		return defaultMaxOnlineServices
+	}
+	return positiveOrDefault(s.MaxOnlineServices, defaultMaxOnlineServices)
+}
+
+func (s *Settings) serviceTTL() time.Duration {
+	if s == nil {
+		return time.Duration(defaultServiceTTLSeconds) * time.Second
+	}
+	return secondsOrDefault(s.ServiceTTLSeconds, defaultServiceTTLSeconds)
+}
+
+func (s *Settings) maxStoredServices() int {
+	if s == nil {
+		return defaultMaxStoredServices
+	}
+	return positiveOrDefault(s.MaxStoredServices, defaultMaxStoredServices)
+}
+
 func tryAcquireSem(sem chan struct{}) bool {
 	if sem == nil {
 		return true
@@ -184,6 +205,68 @@ func (l *connLimiter) Release(ip string) {
 	}
 	l.mu.Unlock()
 	<-l.global
+}
+
+// tokenLimiter is a small per-key token bucket used to slow down registration
+// floods from a single source IP. It is best-effort and self-cleaning.
+type tokenLimiter struct {
+	rate  float64
+	burst float64
+
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	lastGC  time.Time
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func newTokenLimiter(ratePerSecond, burst float64) *tokenLimiter {
+	return &tokenLimiter{
+		rate:    ratePerSecond,
+		burst:   burst,
+		buckets: map[string]*tokenBucket{},
+		lastGC:  time.Now(),
+	}
+}
+
+func (l *tokenLimiter) Allow(key string) bool {
+	if l == nil {
+		return true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.lastGC) > 5*time.Minute {
+		for k, b := range l.buckets {
+			if now.Sub(b.last) > 10*time.Minute {
+				delete(l.buckets, k)
+			}
+		}
+		l.lastGC = now
+	}
+	if len(l.buckets) > 65536 {
+		for k := range l.buckets {
+			delete(l.buckets, k)
+		}
+	}
+	b, ok := l.buckets[key]
+	if !ok {
+		b = &tokenBucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	b.tokens += now.Sub(b.last).Seconds() * l.rate
+	if b.tokens > l.burst {
+		b.tokens = l.burst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 type nodeCounters struct {

@@ -72,6 +72,7 @@ node                                                    peer
 | `4` | peer list request | signed peer envelope |
 | `6` | client exit session | 2-byte length + exit capabilities JSON, then yamux |
 | `7` | agent exit session | 2-byte length + exit capabilities JSON, then yamux |
+| `8` | service readiness update | 4-byte length + `ServiceUpdate` JSON; old nodes reply status `5` |
 
 Status byte sent by the node:
 
@@ -116,9 +117,38 @@ After a `ctype = 1` handshake and `status = 0`:
     { "virtual_port": 80, "alias": "blog" }
   ],
   "e2e": true,
-  "protocol": 2
+  "protocol": 2,
+  "readiness": 1,
+  "ready_ports": [80]
 }
 ```
+
+`readiness` and `ready_ports` are optional and additive:
+
+- `services` always lists **every configured** virtual port, so old nodes see
+  the same non-empty registration they always accepted.
+- When `readiness >= 1`, the agent supports the readiness extension and
+  `ready_ports` is the subset of declared ports whose local target is currently
+  reachable (may be empty). New nodes only make those ports resolvable.
+- When `readiness` is absent (old agent), new nodes fall back to the legacy
+  behavior: every declared service is resolvable while the session is alive.
+- Old nodes ignore both unknown fields and keep announcing every declared
+  service; they reject `ctype 8` below with status `5`.
+
+Readiness updates are sent on `ctype = 8` connections. After the normal
+handshake and status `0`, the agent writes a length-prefixed JSON snapshot:
+
+```json
+{ "name": "kzdvvj2umnduyauf.surface", "ready_ports": [80], "seq": 3, "ts": 1766000000 }
+```
+
+`seq` is monotonic per identity; the node ignores stale snapshots. Snapshots
+are idempotent and replace the active set for the live session of that key.
+`ready_ports` must be a subset of the ports declared in the registration.
+Old nodes answer `ctype 8` with status `5`; the agent then logs once and stops
+sending updates for that node while keeping the registration alive. Nodes that
+are offline or slow do not affect resolution elsewhere: each node has an
+approximate local view and clients fall back to the next node on `respNotFound`.
 
 Rules enforced by the node (`node.go:154`):
 

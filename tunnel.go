@@ -18,10 +18,17 @@ import (
 )
 
 const (
-	connRegister   byte = 1
-	connRequest    byte = 2
-	connClientExit byte = 6
-	connAgentExit  byte = 7
+	connRegister      byte = 1
+	connRequest       byte = 2
+	connClientExit    byte = 6
+	connAgentExit     byte = 7
+	connServiceUpdate byte = 8
+
+	// serviceReadinessVersion is the value of Registration.Readiness sent by
+	// agents that understand per-port readiness snapshots. Older nodes ignore
+	// the unknown JSON fields and keep announcing every declared service, so
+	// the field is purely opt-in.
+	serviceReadinessVersion = 1
 
 	handshakeTimeout = 15 * time.Second
 )
@@ -55,6 +62,20 @@ type Registration struct {
 	Services []ServiceDeclaration `json:"services"`
 	E2E      bool                 `json:"e2e"`
 	Protocol int                  `json:"protocol"`
+	// Optional readiness extension. Services always carries the full configured
+	// set (old nodes require it non-empty); ReadyPorts carries the subset whose
+	// local target is currently reachable. Old nodes ignore both fields.
+	Readiness  int   `json:"readiness,omitempty"`
+	ReadyPorts []int `json:"ready_ports,omitempty"`
+}
+
+// ServiceUpdate is the payload of a connServiceUpdate connection: a complete,
+// idempotent snapshot of the ports that are ready for one agent identity.
+type ServiceUpdate struct {
+	Name       string `json:"name"`
+	ReadyPorts []int  `json:"ready_ports"`
+	Seq        uint64 `json:"seq"`
+	Timestamp  int64  `json:"ts"`
 }
 
 func yamuxConfig() *yamux.Config {
@@ -166,6 +187,46 @@ func readRegistration(conn net.Conn, timeout time.Duration) (*Registration, erro
 		return nil, err
 	}
 	return &reg, nil
+}
+
+func writeServiceUpdate(conn net.Conn, upd ServiceUpdate) error {
+	raw, err := json.Marshal(upd)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 || len(raw) > 1<<16 {
+		return errors.New("invalid service update size")
+	}
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(raw)))
+	if _, err := conn.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err = conn.Write(raw)
+	return err
+}
+
+func readServiceUpdate(conn net.Conn, timeout time.Duration) (*ServiceUpdate, error) {
+	conn.SetDeadline(time.Now().Add(timeout))
+	defer conn.SetDeadline(time.Time{})
+
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(lenBuf[:])
+	if size == 0 || size > 1<<16 {
+		return nil, errors.New("invalid service update size")
+	}
+	raw := make([]byte, size)
+	if _, err := io.ReadFull(conn, raw); err != nil {
+		return nil, err
+	}
+	var upd ServiceUpdate
+	if err := json.Unmarshal(raw, &upd); err != nil {
+		return nil, err
+	}
+	return &upd, nil
 }
 
 func writeRequestHeader(w io.Writer, host string, port int) error {

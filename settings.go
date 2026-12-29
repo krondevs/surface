@@ -9,10 +9,26 @@ import (
 )
 
 type HiddenService struct {
-	Alias       string `json:"alias"`
-	IdentityDir string `json:"identity_dir"`
-	VirtualPort int    `json:"virtual_port"`
-	Target      string `json:"target"`
+	Alias       string             `json:"alias"`
+	IdentityDir string             `json:"identity_dir"`
+	VirtualPort int                `json:"virtual_port"`
+	Target      string             `json:"target"`
+	HealthCheck *HealthCheckConfig `json:"health_check,omitempty"`
+}
+
+// HealthCheckConfig controls the agent-side liveness probe for one virtual
+// port. All fields are optional; missing values use conservative defaults
+// (enabled, TCP connect, 10s interval, 2s timeout, 2 failures / 1 success).
+// Set Enabled=false to keep the legacy behavior of always advertising the port
+// while the agent session is connected.
+type HealthCheckConfig struct {
+	Enabled         *bool  `json:"enabled,omitempty"`
+	Type            string `json:"type,omitempty"` // "tcp" (default) or "http"
+	Path            string `json:"path,omitempty"` // HTTP path, default "/"
+	IntervalSeconds int    `json:"interval_seconds,omitempty"`
+	TimeoutSeconds  int    `json:"timeout_seconds,omitempty"`
+	Failures        int    `json:"failures,omitempty"`
+	Successes       int    `json:"successes,omitempty"`
 }
 
 type Settings struct {
@@ -104,6 +120,9 @@ type Settings struct {
 	E2EHandshakeTimeoutSeconds  int `json:"e2e_handshake_timeout_seconds"`
 	StreamIdleTimeoutSeconds    int `json:"stream_idle_timeout_seconds"`
 	PeerCallbackConcurrency     int `json:"peer_callback_concurrency"`
+	MaxOnlineServices           int `json:"max_online_services"`
+	ServiceTTLSeconds           int `json:"service_ttl_seconds"`
+	MaxStoredServices           int `json:"max_stored_services"`
 }
 
 const (
@@ -119,6 +138,9 @@ const (
 	defaultE2EHandshakeTimeoutSeconds  = 15
 	defaultStreamIdleTimeoutSeconds    = 900
 	defaultPeerCallbackConcurrency     = 16
+	defaultMaxOnlineServices           = 100000
+	defaultServiceTTLSeconds           = 86400
+	defaultMaxStoredServices           = 200000
 )
 
 var defaultStatsURLs = []string{
@@ -182,6 +204,9 @@ func defaultSettings() *Settings {
 		E2EHandshakeTimeoutSeconds:  defaultE2EHandshakeTimeoutSeconds,
 		StreamIdleTimeoutSeconds:    defaultStreamIdleTimeoutSeconds,
 		PeerCallbackConcurrency:     defaultPeerCallbackConcurrency,
+		MaxOnlineServices:           defaultMaxOnlineServices,
+		ServiceTTLSeconds:           defaultServiceTTLSeconds,
+		MaxStoredServices:           defaultMaxStoredServices,
 	}
 }
 
@@ -309,6 +334,15 @@ func (s *Settings) applyDefaults() {
 	}
 	if s.PeerCallbackConcurrency <= 0 {
 		s.PeerCallbackConcurrency = d.PeerCallbackConcurrency
+	}
+	if s.MaxOnlineServices <= 0 {
+		s.MaxOnlineServices = d.MaxOnlineServices
+	}
+	if s.ServiceTTLSeconds <= 0 {
+		s.ServiceTTLSeconds = d.ServiceTTLSeconds
+	}
+	if s.MaxStoredServices <= 0 {
+		s.MaxStoredServices = d.MaxStoredServices
 	}
 	if s.StatsURLs == nil {
 		s.StatsURLs = append([]string(nil), d.StatsURLs...)
@@ -520,6 +554,15 @@ func (s *Settings) validate() error {
 	}
 	if s.PeerCallbackConcurrency < 0 || s.PeerCallbackConcurrency > 256 {
 		return fmt.Errorf("peer_callback_concurrency must be between 0 and 256")
+	}
+	if s.MaxOnlineServices < 0 || s.MaxOnlineServices > 10_000_000 {
+		return fmt.Errorf("max_online_services must be between 0 and 10000000")
+	}
+	if s.ServiceTTLSeconds < 0 || s.ServiceTTLSeconds > 365*24*3600 {
+		return fmt.Errorf("service_ttl_seconds must be between 0 and 31536000")
+	}
+	if s.MaxStoredServices < 0 || s.MaxStoredServices > 100_000_000 {
+		return fmt.Errorf("max_stored_services must be between 0 and 100000000")
 	}
 	return nil
 }

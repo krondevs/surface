@@ -24,6 +24,12 @@ type Session struct {
 	ExitEnabled  atomic.Bool
 	ExitInflight atomic.Int64
 
+	// Agent readiness extension (nil/false for legacy agents).
+	readiness     bool
+	declaredPorts map[int]struct{}
+	readinessMu   sync.Mutex
+	readinessSeq  uint64
+
 	streamSem chan struct{}
 }
 
@@ -74,6 +80,23 @@ func (m *SessionManager) Get(id string) (*Session, bool) {
 	defer m.mu.RUnlock()
 	s, ok := m.sessions[id]
 	return s, ok
+}
+
+// FindLatestAgentByKey returns the most recently created live agent session
+// for the given public key.
+func (m *SessionManager) FindLatestAgentByKey(publicKey string) (*Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *Session
+	for _, s := range m.sessions {
+		if s.Role != "agent" || s.PublicKey != publicKey {
+			continue
+		}
+		if best == nil || s.CreatedAt.After(best.CreatedAt) {
+			best = s
+		}
+	}
+	return best, best != nil
 }
 
 func (m *SessionManager) Snapshot() []*Session {

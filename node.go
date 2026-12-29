@@ -26,6 +26,7 @@ type Node struct {
 	settings    *Settings
 	db          *gorm.DB
 	registry    *Registry
+	directory   *ServiceDirectory
 	sessions    *SessionManager
 	internet    *InternetDialer
 	clientExits *ClientExitPool
@@ -37,6 +38,7 @@ type Node struct {
 
 	limitsOnce    sync.Once
 	conns         *connLimiter
+	regLimits     *tokenLimiter
 	streamSem     chan struct{}
 	agentSessions atomic.Int64
 	counters      nodeCounters
@@ -48,6 +50,7 @@ func (n *Node) initLimits() {
 	}
 	n.limitsOnce.Do(func() {
 		n.conns = newConnLimiter(n.settings.maxConnections(), n.settings.maxConnectionsPerIP())
+		n.regLimits = newTokenLimiter(4, 64)
 		n.streamSem = make(chan struct{}, n.settings.maxStreamsGlobal())
 	})
 }
@@ -111,12 +114,16 @@ func runNode(ctx context.Context, s *Settings, logger *log.Logger) error {
 		settings:  s,
 		db:        db,
 		registry:  NewRegistry(db),
+		directory: NewServiceDirectory(s.maxOnlineServices()),
 		sessions:  NewSessionManager(),
 		internet:  internet,
 		identity:  nodeKey,
 		publicKey: publicKey,
 		stats:     NewTrafficMeter(),
 		logger:    logger,
+	}
+	if err := node.registry.MarkAllServicesOffline(); err != nil {
+		logger.Printf("registry: could not reset stale online rows: %v", err)
 	}
 	node.peers = NewPeerManager(s, node.registry, nodeKey, logger)
 	node.clientExits = NewClientExitPool(s, node.sessions, logger)
@@ -228,6 +235,11 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 			writeStatus(conn, 2)
 			return
 		}
+		if !n.allowRegistration(ipString(remoteIP(conn))) {
+			n.counters.rejectedAgents.Add(1)
+			writeStatus(conn, 2)
+			return
+		}
 		if err := writeStatus(conn, 0); err != nil {
 			return
 		}
@@ -240,6 +252,11 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 			return
 		}
 		if err := validateAgentServices(reg.Services, n.settings.maxServicesPerAgent()); err != nil {
+			n.counters.rejectedAgents.Add(1)
+			return
+		}
+		readyPorts, readiness, err := resolveReadyPorts(reg)
+		if err != nil {
 			n.counters.rejectedAgents.Add(1)
 			return
 		}
@@ -262,17 +279,52 @@ func (n *Node) handleTunnelConn(conn net.Conn) {
 			Conn:      conn,
 			Mux:       mux,
 			CreatedAt: time.Now(),
+			readiness: readiness,
 		}
+		session.declaredPorts = declaredPortSet(reg.Services)
 		session.initStreams(n.settings.maxStreamsPerSession())
 		n.sessions.Add(session)
-		for _, svc := range reg.Services {
-			n.registry.UpsertService(name, publicKey, svc.VirtualPort, sessionID)
+		if n.directory != nil {
+			if err := n.directory.Replace(sessionID, name, publicKey, readyPorts); err != nil {
+				n.sessions.Remove(sessionID)
+				n.counters.rejectedAgents.Add(1)
+				n.logger.Printf("agent rejected name=%s: %v", name, err)
+				return
+			}
 		}
-		n.logger.Printf("agent registered name=%s services=%d", name, len(reg.Services))
+		readyMap := portSet(readyPorts)
+		if err := n.registry.UpsertServices(name, publicKey, sessionID, reg.Services, readyMap); err != nil {
+			n.logger.Printf("registry: upsert %s failed: %v", name, err)
+		}
+		if readiness {
+			n.logger.Printf("agent registered name=%s services=%d ready=%d readiness=1", name, len(reg.Services), len(readyPorts))
+		} else {
+			n.logger.Printf("agent registered name=%s services=%d (legacy)", name, len(reg.Services))
+		}
 		<-mux.CloseChan()
+		if n.directory != nil {
+			n.directory.RemoveSession(sessionID)
+		}
 		n.registry.MarkSessionOffline(sessionID)
 		n.sessions.Remove(sessionID)
 		n.logger.Printf("agent disconnected name=%s", name)
+
+	case connServiceUpdate:
+		if !n.agentAllowed(publicKey) {
+			writeStatus(conn, 2)
+			return
+		}
+		if err := writeStatus(conn, 0); err != nil {
+			return
+		}
+		upd, err := readServiceUpdate(conn, n.settings.handshakeTimeout())
+		if err != nil {
+			return
+		}
+		if NormalizeHost(upd.Name) != DeriveName(pub) {
+			return
+		}
+		n.applyServiceUpdate(publicKey, upd)
 
 	case connRequest:
 		if !n.clientAllowed(publicKey) {
@@ -448,7 +500,7 @@ func (n *Node) handleRequestStream(session *Session, stream net.Conn) {
 	}
 
 	if IsSurfaceName(host) {
-		service, err := n.registry.Lookup(host, port)
+		service, err := n.lookupService(host, port)
 		if err != nil {
 			writeResponseHeader(stream, respNotFound, false, nil, 0)
 			return
@@ -598,7 +650,7 @@ func (n *Node) acquireAgentStream(session *Session) (func(), error) {
 func (n *Node) DialTargetRaw(host string, port int) (net.Conn, error) {
 	host = NormalizeHost(host)
 	if IsSurfaceName(host) {
-		service, err := n.registry.Lookup(host, port)
+		service, err := n.lookupService(host, port)
 		if err != nil {
 			return nil, err
 		}
@@ -630,7 +682,7 @@ func (n *Node) DialTargetRaw(host string, port int) (net.Conn, error) {
 // local proxy and by the statistics reporter's .surface fallback.
 func (n *Node) DialSurfaceE2E(host string, port int) (net.Conn, error) {
 	host = NormalizeHost(host)
-	service, err := n.registry.Lookup(host, port)
+	service, err := n.lookupService(host, port)
 	if err != nil {
 		return nil, err
 	}
@@ -673,8 +725,24 @@ func (n *Node) DialSurfaceE2E(host string, port int) (net.Conn, error) {
 	return &releaseOnCloseConn{Conn: secure, release: release}, nil
 }
 
+// runSweeper prunes the cold catalog (expired offline rows and hard row cap).
+// Liveness of online services is tracked in memory and by the agent
+// connection itself, so there are no per-session heartbeat writes.
 func (n *Node) runSweeper(ctx context.Context) {
-	interval := time.Duration(n.settings.HeartbeatSecond) * time.Second
+	prune := func() {
+		if n.registry == nil {
+			return
+		}
+		cutoff := time.Now().Add(-n.settings.serviceTTL())
+		if err := n.registry.PruneServices(cutoff, n.settings.maxStoredServices()); err != nil {
+			n.logger.Printf("registry prune failed: %v", err)
+		}
+	}
+	prune()
+	interval := 60 * time.Second
+	if hb := time.Duration(n.settings.HeartbeatSecond) * time.Second; hb > interval {
+		interval = hb
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -682,11 +750,7 @@ func (n *Node) runSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, session := range n.sessions.Snapshot() {
-				if session.Role == "agent" {
-					n.registry.Heartbeat(session.ID)
-				}
-			}
+			prune()
 		}
 	}
 }
@@ -720,6 +784,139 @@ func (n *Node) nodeAllowed(publicKey string) bool {
 		}
 	}
 	return false
+}
+
+func (n *Node) allowRegistration(ip string) bool {
+	if n == nil {
+		return true
+	}
+	n.initLimits()
+	return n.regLimits.Allow("register|" + ip)
+}
+
+// lookupService resolves from the in-memory active directory. Nodes built
+// without a directory (unit tests) keep the historical registry lookup.
+func (n *Node) lookupService(host string, port int) (*ActiveService, error) {
+	if n.directory != nil {
+		svc, ok := n.directory.Lookup(host, port)
+		if !ok {
+			return nil, errServiceNotFound
+		}
+		return &svc, nil
+	}
+	if n.registry == nil {
+		return nil, errServiceNotFound
+	}
+	svc, err := n.registry.Lookup(host, port)
+	if err != nil {
+		return nil, err
+	}
+	return &ActiveService{
+		Name:        svc.Name,
+		VirtualPort: svc.VirtualPort,
+		PublicKey:   svc.PublicKey,
+		SessionID:   svc.SessionID,
+	}, nil
+}
+
+// resolveReadyPorts extracts the active port set from a registration. Agents
+// without the readiness extension (old agents) keep the legacy behavior: every
+// declared service is active while the session is alive. New agents send the
+// full configured set in Services plus the reachable subset in ReadyPorts.
+func resolveReadyPorts(reg *Registration) ([]int, bool, error) {
+	if reg == nil {
+		return nil, false, errors.New("nil registration")
+	}
+	declared := make(map[int]struct{}, len(reg.Services))
+	for _, svc := range reg.Services {
+		declared[svc.VirtualPort] = struct{}{}
+	}
+	if reg.Readiness < serviceReadinessVersion {
+		out := make([]int, 0, len(reg.Services))
+		for _, svc := range reg.Services {
+			out = append(out, svc.VirtualPort)
+		}
+		return out, false, nil
+	}
+	seen := make(map[int]struct{}, len(reg.ReadyPorts))
+	out := make([]int, 0, len(reg.ReadyPorts))
+	for _, port := range reg.ReadyPorts {
+		if _, ok := declared[port]; !ok {
+			return nil, true, errors.New("ready port was not declared")
+		}
+		if _, dup := seen[port]; dup {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	return out, true, nil
+}
+
+func declaredPortSet(services []ServiceDeclaration) map[int]struct{} {
+	out := make(map[int]struct{}, len(services))
+	for _, svc := range services {
+		out[svc.VirtualPort] = struct{}{}
+	}
+	return out
+}
+
+func portSet(ports []int) map[int]bool {
+	out := make(map[int]bool, len(ports))
+	for _, port := range ports {
+		out[port] = true
+	}
+	return out
+}
+
+// applyServiceUpdate installs a readiness snapshot on the live agent session
+// and updates the active directory plus the cold catalog. Unknown sessions or
+// legacy agents are ignored, which keeps updates idempotent under races.
+func (n *Node) applyServiceUpdate(publicKey string, upd *ServiceUpdate) {
+	if upd == nil || n.sessions == nil {
+		return
+	}
+	session, ok := n.sessions.FindLatestAgentByKey(publicKey)
+	if !ok || session == nil || !session.readiness {
+		return
+	}
+	session.readinessMu.Lock()
+	if upd.Seq > 0 && upd.Seq <= session.readinessSeq {
+		session.readinessMu.Unlock()
+		return
+	}
+	ready := make([]int, 0, len(upd.ReadyPorts))
+	seen := make(map[int]struct{}, len(upd.ReadyPorts))
+	for _, port := range upd.ReadyPorts {
+		if _, ok := session.declaredPorts[port]; !ok {
+			session.readinessMu.Unlock()
+			return
+		}
+		if _, dup := seen[port]; dup {
+			continue
+		}
+		seen[port] = struct{}{}
+		ready = append(ready, port)
+	}
+	if upd.Seq > session.readinessSeq {
+		session.readinessSeq = upd.Seq
+	}
+	session.readinessMu.Unlock()
+
+	if n.directory != nil {
+		if err := n.directory.Replace(session.ID, session.Name, session.PublicKey, ready); err != nil {
+			n.logger.Printf("agent readiness name=%s rejected: %v", session.Name, err)
+			return
+		}
+	}
+	declared := make([]int, 0, len(session.declaredPorts))
+	for port := range session.declaredPorts {
+		declared = append(declared, port)
+	}
+	if err := n.registry.SetServiceReadiness(session.Name, declared, portSet(ready)); err != nil {
+		n.logger.Printf("registry: readiness %s failed: %v", session.Name, err)
+	}
+	n.logger.Printf("agent readiness name=%s ready=%d/%d", session.Name, len(ready), len(declared))
 }
 
 func validateAgentServices(services []ServiceDeclaration, max int) error {

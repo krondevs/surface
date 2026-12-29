@@ -20,6 +20,8 @@ type agentIdentity struct {
 	priv         ed25519.PrivateKey
 	targets      map[int]string
 	declarations []ServiceDeclaration
+	checks       map[int]serviceCheck
+	tracker      *readinessTracker
 }
 
 func groupByIdentity(s *Settings) ([]*agentIdentity, error) {
@@ -35,7 +37,7 @@ func groupByIdentity(s *Settings) ([]*agentIdentity, error) {
 		}
 		identity, ok := byDir[dir]
 		if !ok {
-			identity = &agentIdentity{dir: dir, targets: map[int]string{}}
+			identity = &agentIdentity{dir: dir, targets: map[int]string{}, checks: map[int]serviceCheck{}}
 			byDir[dir] = identity
 			order = append(order, dir)
 		}
@@ -44,6 +46,7 @@ func groupByIdentity(s *Settings) ([]*agentIdentity, error) {
 				service.VirtualPort, dir, existing, service.Target)
 		}
 		identity.targets[service.VirtualPort] = service.Target
+		identity.checks[service.VirtualPort] = resolveServiceCheck(service)
 		identity.declarations = append(identity.declarations, ServiceDeclaration{
 			VirtualPort: service.VirtualPort,
 			Alias:       service.Alias,
@@ -89,7 +92,7 @@ func runAgentWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger,
 			return err
 		}
 		logger.Printf("identity %s -> %s (%d service(s))", identity.dir, identity.name, len(identity.declarations))
-		checkTargets(logger, identity)
+		identity.tracker = startReadinessChecks(ctx, logger, identity)
 	}
 
 	pools := make([]*agentNodePool, 0, len(identities))
@@ -203,7 +206,7 @@ func agentNodeLoop(ctx context.Context, s *Settings, logger *log.Logger, identit
 			return
 		default:
 		}
-		if err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, meter, streams, addr); err != nil {
+		if err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, identity.tracker, meter, streams, addr); err != nil {
 			logger.Printf("agent[%s] node %s session ended: %v", identity.name, addr, err)
 		}
 		select {
@@ -281,18 +284,7 @@ func agentExitSession(ctx context.Context, s *Settings, logger *log.Logger, iden
 	return nil
 }
 
-func checkTargets(logger *log.Logger, identity *agentIdentity) {
-	for port, target := range identity.targets {
-		conn, err := net.DialTimeout("tcp", target, 2*time.Second)
-		if err != nil {
-			logger.Printf("agent[%s] target unreachable vport=%d -> %s: %v", identity.name, port, target, err)
-			continue
-		}
-		conn.Close()
-	}
-}
-
-func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed25519.PrivateKey, name string, declarations []ServiceDeclaration, targets map[int]string, meter *TrafficMeter, streams chan struct{}, addr string) error {
+func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed25519.PrivateKey, name string, declarations []ServiceDeclaration, targets map[int]string, tracker *readinessTracker, meter *TrafficMeter, streams chan struct{}, addr string) error {
 	conn, err := dialTLSAddr(s, addr)
 	if err != nil {
 		return err
@@ -302,8 +294,18 @@ func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed2
 	if err := peerHandshake(conn, priv, connRegister, s.handshakeTimeout()); err != nil {
 		return err
 	}
+	reg := Registration{Name: name, Services: declarations, E2E: true, Protocol: 2}
+	readyPorts := 0
+	if tracker != nil {
+		_, ports, _ := tracker.Current()
+		readyPorts = len(ports)
+		reg.Readiness = serviceReadinessVersion
+		reg.ReadyPorts = ports
+	} else {
+		readyPorts = len(declarations)
+	}
 	conn.SetWriteDeadline(time.Now().Add(s.handshakeTimeout()))
-	if err := writeRegistration(conn, Registration{Name: name, Services: declarations, E2E: true, Protocol: 2}); err != nil {
+	if err := writeRegistration(conn, reg); err != nil {
 		return err
 	}
 	conn.SetWriteDeadline(time.Time{})
@@ -311,12 +313,18 @@ func agentSession(ctx context.Context, s *Settings, logger *log.Logger, priv ed2
 	if err != nil {
 		return err
 	}
-	logger.Printf("registered %s with %d service(s) on %s", name, len(declarations), addr)
+	logger.Printf("registered %s with %d service(s) (%d ready) on %s", name, len(declarations), readyPorts, addr)
+
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
 
 	go func() {
 		<-ctx.Done()
 		mux.Close()
 	}()
+	if tracker != nil {
+		go serviceUpdateLoop(sessionCtx, s, logger, priv, name, tracker, addr)
+	}
 
 	sessionSem := make(chan struct{}, s.maxStreamsPerSession())
 	for {

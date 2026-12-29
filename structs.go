@@ -12,7 +12,7 @@ type Service struct {
 	PublicKey   string    `gorm:"column:public_key;index" json:"public_key"`
 	VirtualPort int       `gorm:"column:virtual_port;uniqueIndex:idx_name_port" json:"virtual_port"`
 	Status      string    `gorm:"column:status;index" json:"status"`
-	SessionID   string    `gorm:"column:session_id" json:"session_id"`
+	SessionID   string    `gorm:"column:session_id;index" json:"session_id"`
 	LastSeen    time.Time `gorm:"column:last_seen;index" json:"last_seen"`
 }
 

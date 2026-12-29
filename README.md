@@ -342,7 +342,7 @@ default — the CLI subcommand always wins. If `settings.json` is absent, the bi
 | `aliases` | `{}` | Local `name.surface -> id.surface` aliases |
 | `identity_dir` | `identity` | Default agent identity directory |
 | `hidden_services` | one `apix24` example | Services to publish (see below); edit or remove the example |
-| `heartbeat_seconds` | `15` | Registry refresh interval |
+| `heartbeat_seconds` | `15` | Residual liveness sweep interval (DB heartbeats are no longer written) |
 
 ### Agent services (`hidden_services[]`)
 
@@ -352,12 +352,16 @@ default — the CLI subcommand always wins. If `settings.json` is absent, the bi
 | `identity_dir` | Key directory; **same dir = same address**, different dir = different address |
 | `virtual_port` | Public port on the `.surface` address |
 | `target` | Local service to forward to (`host:port`) |
+| `health_check` | Optional. `enabled` (default `true`), `type` (`tcp` or `http`), `path` (HTTP), `interval_seconds` (10), `timeout_seconds` (2), `failures` (2), `successes` (1). When the target is down the agent withdraws the port from capable nodes; set `enabled:false` for legacy always-announced behavior |
 
 ### Node
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `db_name` | `surface.db` | SQLite registry (WAL) |
+| `db_name` | `surface.db` | SQLite cold catalog (WAL); active resolution lives in memory |
+| `max_online_services` | `100000` | Cap of simultaneously resolvable `(name, port)` entries |
+| `service_ttl_seconds` | `86400` | Offline cold-catalog rows are pruned after this TTL |
+| `max_stored_services` | `200000` | Hard cap of cold-catalog rows (oldest offline rows dropped first) |
 | `tunnel_listen` | `0.0.0.0:9253` | Public tunnel listener |
 | `proxy_listen` | `127.0.0.1:9252` | Optional local proxy on the node |
 | `health_listen` | `127.0.0.1:9292` | `/healthz` endpoint (`""` disables) |

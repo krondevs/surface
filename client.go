@@ -56,6 +56,9 @@ func runClientWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger
 		discovery.Subscribe(func(peer PeerInfo) {
 			dialer.AddPeer(peer.Address)
 		})
+		discovery.SubscribeRemove(func(addr string) {
+			dialer.RemovePeer(addr)
+		})
 	}
 
 	sessionCtx, cancel := context.WithCancel(ctx)

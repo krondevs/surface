@@ -87,6 +87,9 @@ type Settings struct {
 	PeerMax            int      `json:"peer_max"`
 	PeerCacheFile      string   `json:"peer_cache_file"`
 	PeerAllowPrivate   bool     `json:"peer_allow_private"`
+	// PeerDenylist blocks nodes/peers by address (host:port). Denied addresses
+	// are never dialed or re-added from discovery/cache.
+	PeerDenylist []string `json:"peer_denylist"`
 
 	NodeAddr        string            `json:"node_addr"`
 	NodeAddrs       []string          `json:"node_addrs"`
@@ -179,6 +182,7 @@ func defaultSettings() *Settings {
 		PeerRefreshSeconds:      300,
 		PeerMax:                 64,
 		PeerCacheFile:           "keys/peers.json",
+		PeerDenylist:            []string{},
 
 		ExitPolicy:                "direct",
 		ClientExitStrategy:        "round_robin",
@@ -392,6 +396,23 @@ func (s *Settings) effectiveNodeAddrs() []string {
 		return s.effectiveSeedNodes()
 	}
 	return nil
+}
+
+// peerDenied reports whether addr is in peer_denylist.
+func (s *Settings) peerDenied(addr string) bool {
+	if s == nil || len(s.PeerDenylist) == 0 {
+		return false
+	}
+	norm := normalizePeerAddrLoose(strings.TrimSpace(addr))
+	if norm == "" {
+		return false
+	}
+	for _, raw := range s.PeerDenylist {
+		if normalizePeerAddrLoose(strings.TrimSpace(raw)) == norm {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveNodeStrategy returns the normalized strategy name.

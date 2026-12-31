@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"log"
 	"math/rand"
 	"net"
@@ -11,6 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	peerFailureRemove = 3
+	peerQuarantineMin = time.Minute
+	peerQuarantineMax = 6 * time.Hour
 )
 
 // PeerManager runs on a node: it announces itself to seeds and known peers,
@@ -492,8 +499,11 @@ type PeerDiscovery struct {
 	mu          sync.RWMutex
 	peers       map[string]PeerInfo
 	subs        []func(PeerInfo)
+	removeSubs  []func(string)
 	lastRequest map[string]time.Time
 	knownKeys   map[string]string
+	failures    map[string]int
+	quarantine  map[string]time.Time
 }
 
 func NewPeerDiscovery(s *Settings, logger *log.Logger) (*PeerDiscovery, error) {
@@ -518,6 +528,8 @@ func NewPeerDiscovery(s *Settings, logger *log.Logger) (*PeerDiscovery, error) {
 		peers:       map[string]PeerInfo{},
 		lastRequest: map[string]time.Time{},
 		knownKeys:   map[string]string{},
+		failures:    map[string]int{},
+		quarantine:  map[string]time.Time{},
 	}
 	for _, addr := range s.effectiveNodeAddrs() {
 		d.addPeer(PeerInfo{Address: addr, Source: "bootstrap"}, false)
@@ -564,12 +576,16 @@ func (d *PeerDiscovery) refresh(ctx context.Context) {
 	sem := make(chan struct{}, 4)
 	for _, addr := range addrs {
 		addr = normalizePeerAddrLoose(addr)
-		if addr == "" || seen[addr] {
+		if addr == "" || seen[addr] || d.settings.peerDenied(addr) {
 			continue
 		}
 		seen[addr] = true
 		d.mu.Lock()
 		if ts, ok := d.lastRequest[addr]; ok && time.Since(ts) < time.Duration(d.settings.PeerRefreshSeconds)*time.Second/2 {
+			d.mu.Unlock()
+			continue
+		}
+		if until, ok := d.quarantine[addr]; ok && time.Now().Before(until) {
 			d.mu.Unlock()
 			continue
 		}
@@ -585,14 +601,22 @@ func (d *PeerDiscovery) refresh(ctx context.Context) {
 }
 
 func (d *PeerDiscovery) fetch(ctx context.Context, addr string) {
+	if err := d.fetchPeer(ctx, addr); err != nil {
+		d.recordFailure(addr)
+		return
+	}
+	d.recordSuccess(addr)
+}
+
+func (d *PeerDiscovery) fetchPeer(ctx context.Context, addr string) error {
 	conn, err := dialTLSAddr(d.settings, addr)
 	if err != nil {
-		return
+		return err
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(peerConnectTimeout + peerIOTimeout))
 	if err := peerHandshake(conn, d.key, connPeers, d.settings.handshakeTimeout()); err != nil {
-		return
+		return err
 	}
 	conn.SetDeadline(time.Now().Add(peerIOTimeout))
 	defer conn.SetDeadline(time.Time{})
@@ -602,31 +626,31 @@ func (d *PeerDiscovery) fetch(ctx context.Context, addr string) {
 		Limit:     d.settings.PeerMax,
 		Timestamp: time.Now().Unix(),
 	}); err != nil {
-		return
+		return err
 	}
 	env, err := readPeerFrame(conn)
 	if err != nil {
-		return
+		return err
 	}
 	var response peersResponseMessage
 	if err := json.Unmarshal(env.Payload, &response); err != nil {
-		return
+		return err
 	}
 	if response.Type != "peers" {
-		return
+		return errors.New("unexpected peer response type")
 	}
 	nodePub, err := ParsePublicKey(response.NodePublicKey)
 	if err != nil {
-		return
+		return err
 	}
 	if _, err := verifyPeerEnvelope("peers", env, nodePub); err != nil {
-		return
+		return err
 	}
 	if !unixNowValid(response.Timestamp) {
-		return
+		return errors.New("stale peer list timestamp")
 	}
 	if !d.rememberNodeKey(addr, response.NodePublicKey) {
-		return
+		return errors.New("node key changed")
 	}
 	for _, peer := range response.Peers {
 		if peer.Source == "" {
@@ -634,6 +658,79 @@ func (d *PeerDiscovery) fetch(ctx context.Context, addr string) {
 		}
 		d.addPeer(peer, true)
 	}
+	return nil
+}
+
+// recordFailure quarantines an unreachable peer with exponential backoff and
+// drops it from the active peer set after repeated failures. Gossip responses
+// must never resurrect a quarantined address.
+func (d *PeerDiscovery) recordFailure(addr string) {
+	addr = normalizePeerAddrLoose(addr)
+	if addr == "" {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	d.failures[addr]++
+	n := d.failures[addr]
+	wait := peerQuarantineMin
+	for i := 1; i < n && wait < peerQuarantineMax; i++ {
+		wait *= 2
+	}
+	if wait > peerQuarantineMax {
+		wait = peerQuarantineMax
+	}
+	d.quarantine[addr] = now.Add(wait)
+	removed := false
+	if n >= peerFailureRemove {
+		for key, peer := range d.peers {
+			if peer.Address == addr {
+				delete(d.peers, key)
+				removed = true
+			}
+		}
+	}
+	d.mu.Unlock()
+	if removed {
+		d.save()
+		d.notifyRemove(addr)
+	}
+}
+
+func (d *PeerDiscovery) recordSuccess(addr string) {
+	addr = normalizePeerAddrLoose(addr)
+	if addr == "" {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	delete(d.failures, addr)
+	delete(d.quarantine, addr)
+	found := false
+	for key, peer := range d.peers {
+		if peer.Address == addr {
+			peer.LastSeen = now
+			d.peers[key] = peer
+			found = true
+		}
+	}
+	d.mu.Unlock()
+	if found {
+		d.save()
+		return
+	}
+	d.addPeer(PeerInfo{Address: addr, LastSeen: now, Source: "bootstrap"}, true)
+}
+
+func (d *PeerDiscovery) quarantined(addr string) bool {
+	addr = normalizePeerAddrLoose(addr)
+	if addr == "" {
+		return false
+	}
+	d.mu.RLock()
+	until, ok := d.quarantine[addr]
+	d.mu.RUnlock()
+	return ok && time.Now().Before(until)
 }
 
 func (d *PeerDiscovery) rememberNodeKey(addr, key string) bool {
@@ -658,6 +755,9 @@ func (d *PeerDiscovery) addPeer(peer PeerInfo, persist bool) {
 	if addr == "" {
 		return
 	}
+	if d.settings.peerDenied(addr) || d.quarantined(addr) {
+		return
+	}
 	if peer.PublicKey == "" && peer.Source != "bootstrap" {
 		return
 	}
@@ -678,7 +778,9 @@ func (d *PeerDiscovery) addPeer(peer PeerInfo, persist bool) {
 	}
 	if existing, ok := d.peers[key]; ok {
 		existing.Address = addr
-		existing.LastSeen = time.Now()
+		// LastSeen is only updated by a direct, successful contact with the
+		// peer (recordSuccess). Seeing a peer in someone else's gossip list
+		// must not keep a dead node alive in the cache forever.
 		if peer.Source != "" {
 			existing.Source = peer.Source
 		}
@@ -760,6 +862,26 @@ func (d *PeerDiscovery) Subscribe(fn func(PeerInfo)) {
 	d.mu.Unlock()
 	for _, peer := range existing {
 		go fn(peer)
+	}
+}
+
+// SubscribeRemove registers a callback invoked when a peer is evicted after
+// repeated connection failures.
+func (d *PeerDiscovery) SubscribeRemove(fn func(addr string)) {
+	if d == nil || fn == nil {
+		return
+	}
+	d.mu.Lock()
+	d.removeSubs = append(d.removeSubs, fn)
+	d.mu.Unlock()
+}
+
+func (d *PeerDiscovery) notifyRemove(addr string) {
+	d.mu.RLock()
+	subs := append([]func(string){}, d.removeSubs...)
+	d.mu.RUnlock()
+	for _, fn := range subs {
+		go fn(addr)
 	}
 }
 

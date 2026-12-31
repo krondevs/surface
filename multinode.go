@@ -33,6 +33,9 @@ type nodePool struct {
 	rtt    time.Duration
 	err    error
 	exitV2 bool
+
+	removed    chan struct{}
+	removeOnce sync.Once
 }
 
 func (n *nodePool) setSession(mux *yamux.Session, rtt time.Duration, exitV2 bool) {
@@ -81,6 +84,9 @@ type MultiNodeDialer struct {
 	strategy string
 	rr       atomic.Uint64 // atomic counter for round-robin
 
+	failLogMu sync.Mutex
+	failLogs  map[string]time.Time
+
 	exitMu     sync.RWMutex
 	exitServer *ExitServer
 	exitCaps   ClientExitCaps
@@ -94,6 +100,7 @@ func NewMultiNodeDialer(s *Settings, priv ed25519.PrivateKey, logger *log.Logger
 		aliases:  s.Aliases,
 		logger:   logger,
 		nodes:    map[string]*nodePool{},
+		failLogs: map[string]time.Time{},
 		maxNodes: s.PeerMax,
 		strategy: s.effectiveNodeStrategy(),
 		exitCaps: ClientExitCaps{
@@ -182,7 +189,7 @@ func normalizeNodeAddr(addr string) string {
 
 func (m *MultiNodeDialer) addNodeLocked(addr string) *nodePool {
 	addr = normalizeNodeAddr(addr)
-	if addr == "" {
+	if addr == "" || (m.settings != nil && m.settings.peerDenied(addr)) {
 		return nil
 	}
 	if node, ok := m.nodes[addr]; ok {
@@ -191,7 +198,7 @@ func (m *MultiNodeDialer) addNodeLocked(addr string) *nodePool {
 	if len(m.nodes) >= m.maxNodes {
 		return nil
 	}
-	node := &nodePool{addr: addr}
+	node := &nodePool{addr: addr, removed: make(chan struct{})}
 	m.nodes[addr] = node
 	return node
 }
@@ -206,6 +213,9 @@ func (m *MultiNodeDialer) AddInitialPeer(addr string) {
 // AddPeer registers a dynamically discovered peer and starts maintaining it.
 func (m *MultiNodeDialer) AddPeer(addr string) bool {
 	addr = normalizeNodeAddr(addr)
+	if addr == "" || (m.settings != nil && m.settings.peerDenied(addr)) {
+		return false
+	}
 	m.mu.Lock()
 	if _, ok := m.nodes[addr]; ok {
 		m.mu.Unlock()
@@ -215,7 +225,7 @@ func (m *MultiNodeDialer) AddPeer(addr string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	node := &nodePool{addr: addr}
+	node := &nodePool{addr: addr, removed: make(chan struct{})}
 	m.nodes[addr] = node
 	ctx := m.ctx
 	if m.stopped || ctx == nil || ctx.Err() != nil {
@@ -230,6 +240,37 @@ func (m *MultiNodeDialer) AddPeer(addr string) bool {
 	}()
 	m.logger.Printf("discovered peer %s", node.addr)
 	return true
+}
+
+// RemovePeer permanently drops a node from the pool and closes its session.
+// Called when peer discovery evicts an unreachable peer or when a denylist is
+// applied.
+func (m *MultiNodeDialer) RemovePeer(addr string) bool {
+	addr = normalizeNodeAddr(addr)
+	m.mu.Lock()
+	node, ok := m.nodes[addr]
+	if ok {
+		delete(m.nodes, addr)
+	}
+	m.mu.Unlock()
+	if !ok || node == nil {
+		return false
+	}
+	node.removeOnce.Do(func() { close(node.removed) })
+	if mux, _, _ := node.snapshot(); mux != nil {
+		mux.Close()
+	}
+	if m.logger != nil {
+		m.logger.Printf("node %s removed", addr)
+	}
+	return true
+}
+
+func (m *MultiNodeDialer) hasNode(addr string) bool {
+	m.mu.RLock()
+	_, ok := m.nodes[normalizeNodeAddr(addr)]
+	m.mu.RUnlock()
+	return ok
 }
 
 func (m *MultiNodeDialer) startNode(ctx context.Context, node *nodePool) {
@@ -263,14 +304,28 @@ func (m *MultiNodeDialer) Run(ctx context.Context) {
 	m.wg.Wait()
 }
 
-// maintain keeps a single node connection alive, reconnecting on failure.
+// maintain keeps a single node connection alive, reconnecting with bounded
+// exponential backoff. Unreachable nodes are retried infrequently and their
+// errors are rate-limited so a dead node does not flood the log.
 func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
+	const (
+		backoffMin = 2 * time.Second
+		backoffMax = 5 * time.Minute
+		logEvery   = 10 * time.Minute
+	)
 	backoff := time.Second
+	failures := 0
+	var lastLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-n.removed:
+			return
 		default:
+		}
+		if !m.hasNode(n.addr) {
+			return
 		}
 
 		start := time.Now()
@@ -304,23 +359,47 @@ func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
 				conn.Close()
 			}
 			n.clearSession(err)
-			m.logger.Printf("node %s unavailable: %v", n.addr, err)
+			failures++
+			now := time.Now()
+			if failures == 1 || failures%20 == 0 || now.Sub(lastLog) >= logEvery {
+				m.logger.Printf("node %s unavailable: %v", n.addr, err)
+				lastLog = now
+			}
+			if backoff < backoffMin {
+				backoff = backoffMin
+			}
+			wait := backoff
+			if wait > backoffMax {
+				wait = backoffMax
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(backoff):
+			case <-n.removed:
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
-			if backoff < 15*time.Second {
+			if backoff < backoffMax {
 				backoff *= 2
+				if backoff > backoffMax {
+					backoff = backoffMax
+				}
 			}
 			continue
 		}
 
 		rtt := time.Since(start)
 		n.setSession(mux, rtt, usedExit)
-		m.logger.Printf("connected to node %s (rtt=%s exit_v2=%t)", n.addr, rtt.Round(time.Millisecond), usedExit)
+		if failures > 0 {
+			m.logger.Printf("node %s reconnected after %d failure(s)", n.addr, failures)
+		}
+		failures = 0
 		backoff = time.Second
-
+		lastLog = time.Time{}
+		m.logger.Printf("connected to node %s (rtt=%s exit_v2=%t)", n.addr, rtt.Round(time.Millisecond), usedExit)
 		if usedExit {
 			if server := m.currentExitServer(); server != nil {
 				m.wg.Add(1)
@@ -333,6 +412,9 @@ func (m *MultiNodeDialer) maintain(ctx context.Context, n *nodePool) {
 
 		select {
 		case <-ctx.Done():
+			mux.Close()
+			return
+		case <-n.removed:
 			mux.Close()
 			return
 		case <-mux.CloseChan():
@@ -404,15 +486,16 @@ func (m *MultiNodeDialer) DialTarget(host string, port int) (net.Conn, error) {
 			lastErr = err
 			continue
 		}
+		stream.SetDeadline(time.Now().Add(15 * time.Second))
 		if err := writeRequestHeaderV2(stream, target, port); err != nil {
 			stream.Close()
-			lastErr = err
+			lastErr = fmt.Errorf("node %s: %w", node.addr, err)
 			continue
 		}
 		status, e2e, pub, version, err := readResponseHeader(stream)
 		if err != nil {
 			stream.Close()
-			lastErr = err
+			lastErr = fmt.Errorf("node %s: %w", node.addr, err)
 			continue
 		}
 		if status != respOK {
@@ -432,6 +515,7 @@ func (m *MultiNodeDialer) DialTarget(host string, port int) (net.Conn, error) {
 			continue
 		}
 		if !IsSurfaceName(target) {
+			stream.SetDeadline(time.Time{})
 			return stream, nil
 		}
 		// Zero-trust: a .surface stream must be end-to-end encrypted.
@@ -453,16 +537,39 @@ func (m *MultiNodeDialer) DialTarget(host string, port int) (net.Conn, error) {
 		secure, err := dialE2E(stream, pub, target, port)
 		if err != nil {
 			stream.Close()
-			lastErr = err
+			lastErr = fmt.Errorf("node %s: %w", node.addr, err)
 			continue
 		}
+		secure.SetDeadline(time.Time{})
 		return secure, nil
 	}
 
 	if lastErr == nil {
 		lastErr = errNoNodesAvailable
 	}
+	m.logDialFailure(target, port, lastErr)
 	return nil, lastErr
+}
+
+// logDialFailure records the final target failure at most once per 30s per
+// target, so transient .surface gaps are visible without flooding the log.
+func (m *MultiNodeDialer) logDialFailure(target string, port int, err error) {
+	if m == nil || m.logger == nil {
+		return
+	}
+	key := fmt.Sprintf("%s:%d", target, port)
+	now := time.Now()
+	m.failLogMu.Lock()
+	if m.failLogs == nil {
+		m.failLogs = map[string]time.Time{}
+	}
+	if last, ok := m.failLogs[key]; ok && now.Sub(last) < 30*time.Second {
+		m.failLogMu.Unlock()
+		return
+	}
+	m.failLogs[key] = now
+	m.failLogMu.Unlock()
+	m.logger.Printf("dial %s failed: %v", key, err)
 }
 
 // candidates returns healthy nodes ordered by the configured strategy.

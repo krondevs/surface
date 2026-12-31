@@ -135,6 +135,11 @@ func runAgentWithDiscovery(ctx context.Context, s *Settings, logger *log.Logger,
 		discovery.Subscribe(func(peer PeerInfo) {
 			addPeer(peer.Address)
 		})
+		discovery.SubscribeRemove(func(addr string) {
+			for _, pool := range pools {
+				pool.Remove(addr)
+			}
+		})
 	}
 	for _, pool := range pools {
 		pool.Wait()
@@ -151,9 +156,10 @@ type agentNodePool struct {
 	exitServer *ExitServer
 	streams    chan struct{}
 
-	mu    sync.Mutex
-	addrs map[string]bool
-	wg    sync.WaitGroup
+	mu      sync.Mutex
+	addrs   map[string]bool
+	cancels map[string]context.CancelFunc
+	wg      sync.WaitGroup
 }
 
 func newAgentNodePool(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, meter *TrafficMeter, exitServer *ExitServer, streams chan struct{}) *agentNodePool {
@@ -166,6 +172,7 @@ func newAgentNodePool(ctx context.Context, s *Settings, logger *log.Logger, iden
 		exitServer: exitServer,
 		streams:    streams,
 		addrs:      map[string]bool{},
+		cancels:    map[string]context.CancelFunc{},
 	}
 }
 
@@ -180,18 +187,39 @@ func (p *agentNodePool) Add(addr string) {
 		return
 	}
 	p.addrs[addr] = true
+	loopCtx, cancel := context.WithCancel(p.ctx)
+	p.cancels[addr] = cancel
 	p.mu.Unlock()
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		agentNodeLoop(p.ctx, p.settings, p.logger, p.identity, p.meter, p.streams, addr)
+		agentNodeLoop(loopCtx, p.settings, p.logger, p.identity, p.meter, p.streams, addr)
 	}()
 	if p.exitServer != nil {
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
-			agentExitLoop(p.ctx, p.settings, p.logger, p.identity, p.exitServer, addr)
+			agentExitLoop(loopCtx, p.settings, p.logger, p.identity, p.exitServer, addr)
 		}()
+	}
+}
+
+// Remove stops all loops for an evicted peer address.
+func (p *agentNodePool) Remove(addr string) {
+	addr = normalizeNodeAddr(addr)
+	if addr == "" {
+		return
+	}
+	p.mu.Lock()
+	cancel, ok := p.cancels[addr]
+	if ok {
+		delete(p.cancels, addr)
+		delete(p.addrs, addr)
+	}
+	p.mu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+		p.logger.Printf("agent[%s] node %s removed", p.identity.name, addr)
 	}
 }
 
@@ -200,51 +228,111 @@ func (p *agentNodePool) Wait() {
 }
 
 func agentNodeLoop(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, meter *TrafficMeter, streams chan struct{}, addr string) {
+	const (
+		backoffMin = 5 * time.Second
+		backoffMax = 5 * time.Minute
+		logEvery   = 10 * time.Minute
+	)
+	backoff := backoffMin
+	failures := 0
+	var lastLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		if err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, identity.tracker, meter, streams, addr); err != nil {
-			logger.Printf("agent[%s] node %s session ended: %v", identity.name, addr, err)
+		started := time.Now()
+		err := agentSession(ctx, s, logger, identity.priv, identity.name, identity.declarations, identity.targets, identity.tracker, meter, streams, addr)
+		if ctx.Err() != nil {
+			return
 		}
+		if time.Since(started) > time.Minute {
+			failures = 0
+			backoff = backoffMin
+		}
+		failures++
+		now := time.Now()
+		if err != nil && (failures == 1 || failures%20 == 0 || now.Sub(lastLog) >= logEvery) {
+			logger.Printf("agent[%s] node %s session ended: %v", identity.name, addr, err)
+			lastLog = now
+		}
+		wait := backoff
+		if wait > backoffMax {
+			wait = backoffMax
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(5 * time.Second):
+		case <-timer.C:
+		}
+		if backoff < backoffMax {
+			backoff *= 2
+			if backoff > backoffMax {
+				backoff = backoffMax
+			}
 		}
 	}
 }
 
 func agentExitLoop(ctx context.Context, s *Settings, logger *log.Logger, identity *agentIdentity, exitServer *ExitServer, addr string) {
+	const (
+		backoffMin = 5 * time.Second
+		backoffMax = 5 * time.Minute
+		logEvery   = 10 * time.Minute
+	)
+	backoff := backoffMin
+	failures := 0
+	var lastLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		if err := agentExitSession(ctx, s, logger, identity, exitServer, addr); err != nil {
-			wait := 5 * time.Second
-			if handshakeStatus(err, 5) {
-				// Old node: it does not understand connAgentExit. Keep the normal
-				// agent registration alive and retry infrequently.
-				logger.Printf("agent[%s] node %s does not support exit sessions; retrying later", identity.name, addr)
-				wait = 10 * time.Minute
-			} else {
-				logger.Printf("agent[%s] exit node %s session ended: %v", identity.name, addr, err)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-			continue
+		started := time.Now()
+		err := agentExitSession(ctx, s, logger, identity, exitServer, addr)
+		if ctx.Err() != nil {
+			return
 		}
+		if time.Since(started) > time.Minute {
+			failures = 0
+			backoff = backoffMin
+		}
+		wait := backoff
+		if handshakeStatus(err, 5) {
+			// Old node: it does not understand connAgentExit. Keep the normal
+			// agent registration alive and retry infrequently.
+			if failures == 0 || time.Since(lastLog) >= logEvery {
+				logger.Printf("agent[%s] node %s does not support exit sessions; retrying later", identity.name, addr)
+				lastLog = time.Now()
+			}
+			wait = 30 * time.Minute
+		} else if err != nil {
+			failures++
+			now := time.Now()
+			if failures == 1 || failures%20 == 0 || now.Sub(lastLog) >= logEvery {
+				logger.Printf("agent[%s] exit node %s session ended: %v", identity.name, addr, err)
+				lastLog = now
+			}
+			if wait > backoffMax {
+				wait = backoffMax
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(5 * time.Second):
+		case <-timer.C:
+		}
+		if backoff < backoffMax {
+			backoff *= 2
+			if backoff > backoffMax {
+				backoff = backoffMax
+			}
 		}
 	}
 }
